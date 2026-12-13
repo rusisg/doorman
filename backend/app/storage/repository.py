@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sqlite3
@@ -247,3 +248,73 @@ class StorageRepository:
                 "SELECT COUNT(*) AS cnt FROM approval_queue WHERE status = 'PENDING'"
             ).fetchone()
         return int(row["cnt"]) if row else 0
+
+    def insert_audit_log(
+        self,
+        *,
+        layer: str,
+        rule_id: str,
+        severity: str,
+        action: str,
+        detail: dict[str, Any] | None = None,
+        run_id: str | None = None,
+        created_at: str | None = None,
+    ) -> int:
+        """Insert a structured audit log entry and return its row id."""
+        ts = created_at or datetime.now(timezone.utc).isoformat()
+        detail_json = _serialize_json_field(detail)
+        with self.connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO audit_logs (
+                    run_id, created_at, layer, rule_id, severity, action, detail_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (run_id, ts, layer, rule_id, severity, action, detail_json),
+            )
+            return int(cursor.lastrowid)
+
+    def list_audit_logs(
+        self,
+        *,
+        rule_id: str | None = None,
+        layer: str | None = None,
+        action: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """List audit log rows ordered newest-first with optional filters."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if rule_id:
+            clauses.append("rule_id = ?")
+            params.append(rule_id)
+        if layer:
+            clauses.append("layer = ?")
+            params.append(layer)
+        if action:
+            clauses.append("action = ?")
+            params.append(action)
+
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        query = (
+            "SELECT id, run_id, created_at, layer, rule_id, severity, action, detail_json "
+            f"FROM audit_logs {where} ORDER BY id DESC LIMIT ?"
+        )
+        params.append(limit)
+
+        with self.connect() as conn:
+            rows = conn.execute(query, tuple(params)).fetchall()
+
+        return [
+            {
+                "id": int(row["id"]),
+                "run_id": row["run_id"],
+                "created_at": row["created_at"],
+                "layer": row["layer"],
+                "rule_id": row["rule_id"],
+                "severity": row["severity"],
+                "action": row["action"],
+                "detail": _deserialize_json_field(row["detail_json"], {}),
+            }
+            for row in rows
+        ]

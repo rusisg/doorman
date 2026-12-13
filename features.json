@@ -23,7 +23,7 @@
       "UI on / shows a clear privacy indicator (in-memory PDF parsing, zero disk/PII persistence), friendly 429 messaging, and Resume X-Ray findings with exact PDF_* Rule IDs cleanly at desktop and 390px mobile",
       "Unit tests verify every PDF_* rule, rate-limit toggle, and X-Forwarded-For parsing using programmatically constructed adversarial and benign PDFs"
     ],
-    "status": "pending"
+    "status": "passing"
   },
   {
     "id": "F03-guard-classifier-and-policy-engine",

@@ -31,6 +31,19 @@ def resolve_db_path(
     return candidate
 
 
+def _parse_bool_env(name: str, default: bool) -> bool:
+    """Parse a boolean environment variable cleanly."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    normalized = raw.strip().lower()
+    if normalized in {"false", "0", "no", "off"}:
+        return False
+    if normalized in {"true", "1", "yes", "on"}:
+        return True
+    return default
+
+
 @dataclass(slots=True)
 class Settings:
     """Runtime configuration loaded from environment variables."""
@@ -43,6 +56,11 @@ class Settings:
     cors_origins: list[str] = field(
         default_factory=lambda: ["http://localhost:3000", "http://127.0.0.1:3000"]
     )
+    rate_limit_enabled: bool = True
+    trust_proxy_headers: bool = True
+    max_pdf_bytes: int = 2 * 1024 * 1024
+    max_pdf_pages: int = 5
+    xray_rate_limit_per_hour: int = 60
 
     @property
     def resolved_db_path(self) -> Path:
@@ -68,4 +86,6 @@ class Settings:
                 Path(seed_override) if seed_override else DEFAULT_SEED_BENCHMARK_PATH
             ),
             cors_origins=cors_origins,
+            rate_limit_enabled=_parse_bool_env("RATE_LIMIT_ENABLED", True),
+            trust_proxy_headers=_parse_bool_env("TRUST_PROXY_HEADERS", True),
         )
