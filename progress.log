@@ -1,0 +1,9 @@
+# Doorman — Session Progress Log
+
+- Phase 0 (`BRIEF.md`), Phase 1 (`SPEC.md`, `features.json`), and Phase 2 (`DESIGN.md`) locked and approved.
+- Phase 3 started: implementing `F01-project-scaffold-and-sqlite`.
+- Completed `F01-project-scaffold-and-sqlite` (`status: "passing"`):
+  - Backend: Python 3.11 `.venv`, `StorageRepository` (`backend/app/storage/repository.py`) with auto-created `backend/data/` parent dir, `PRAGMA journal_mode=WAL`, `busy_timeout=5000`, `foreign_keys=ON`, idempotent 7-table schema, `seed_benchmark.json` startup seeding (`[]` placeholder), FastAPI lifespan with `app.state.guard_classifier` slot, `GET /api/health`, and `GET /api/approvals`.
+  - Frontend: Next.js 16 + Tailwind v4 (`pnpm`, `--webpack` dev/build for Node 26.8.2 compatibility), `Gallery Print` CSS tokens in `globals.css`, `Fraunces` + `IBM Plex Mono` + `Instrument Sans`, tightly cropped `frontend/public/doorman-logo.png` (`1495×212`), and persistent `TopNav` across `/`, `/approvals`, `/scorecard`.
+  - Verification: `cd backend && .venv/bin/pytest -q` (4 passed), `cd frontend && pnpm typecheck` (exit 0), `/browser` check across `/`, `/approvals`, `/scorecard` at `1280×800` and `390×844` (HTTP 200 on all routes/fonts/`/api/approvals`, 0px horizontal overflow, crisp logo at 18px/15px, zero app console errors).
+  - Next: `F02-pdf-forensics-xray`.

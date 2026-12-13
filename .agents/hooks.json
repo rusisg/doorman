@@ -1,0 +1,11 @@
+{
+  "verify-on-stop": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "sh -c 'if [ -d backend/tests ]; then (cd backend && .venv/bin/pytest -q); fi && if [ -f frontend/package.json ]; then (cd frontend && pnpm typecheck); fi'",
+        "timeout": 60
+      }
+    ]
+  }
+}

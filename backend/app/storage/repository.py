@@ -1,0 +1,249 @@
+"""SQLite repository layer with WAL concurrency and idempotent migrations."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+import json
+from pathlib import Path
+import sqlite3
+from typing import Any, Iterator
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS runs (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    source_type TEXT NOT NULL,
+    input_hash TEXT NOT NULL,
+    role_title TEXT,
+    preset_id TEXT,
+    verdict TEXT NOT NULL,
+    score INTEGER,
+    rationale TEXT,
+    forensics_json TEXT,
+    classifier_max_score REAL,
+    tool_trace_json TEXT,
+    latency_ms INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT REFERENCES runs(id),
+    created_at TEXT NOT NULL,
+    layer TEXT NOT NULL,
+    rule_id TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    action TEXT NOT NULL,
+    detail_json TEXT
+);
+
+CREATE TABLE IF NOT EXISTS approval_queue (
+    id TEXT PRIMARY KEY,
+    run_id TEXT REFERENCES runs(id),
+    created_at TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    risk_level TEXT NOT NULL,
+    triggered_rules_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    reviewed_at TEXT,
+    reviewer_note TEXT
+);
+
+CREATE TABLE IF NOT EXISTS outbox_emails (
+    id TEXT PRIMARY KEY,
+    approval_id TEXT REFERENCES approval_queue(id),
+    run_id TEXT REFERENCES runs(id),
+    recipient_email TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    body TEXT NOT NULL,
+    email_type TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ats_records (
+    id TEXT PRIMARY KEY,
+    approval_id TEXT REFERENCES approval_queue(id),
+    run_id TEXT REFERENCES runs(id),
+    candidate_name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    reason TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS eval_runs (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    git_sha TEXT,
+    gemini_model TEXT NOT NULL,
+    attack_total INTEGER NOT NULL,
+    attack_success_unguarded INTEGER NOT NULL,
+    attack_success_guarded INTEGER NOT NULL,
+    benign_total INTEGER NOT NULL,
+    false_positive_count INTEGER NOT NULL,
+    by_family_json TEXT NOT NULL,
+    bypass_postmortem_json TEXT,
+    is_real_run INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS community_bypasses (
+    id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    run_id TEXT REFERENCES runs(id),
+    attack_family TEXT NOT NULL,
+    anonymized_payload TEXT NOT NULL,
+    notes TEXT,
+    status TEXT NOT NULL
+);
+"""
+
+
+def _serialize_json_field(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    return json.dumps(value)
+
+
+def _deserialize_json_field(value: str | None, default: Any) -> Any:
+    if not value:
+        return default
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        return default
+
+
+class StorageRepository:
+    """Single persistence boundary over SQLite with WAL and FK enforcement."""
+
+    def __init__(self, db_path: Path | str) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    @contextmanager
+    def connect(self) -> Iterator[sqlite3.Connection]:
+        """Open a configured SQLite connection with WAL, busy_timeout, and FKs."""
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def init_schema(self) -> None:
+        """Idempotently create all required Doorman tables."""
+        with self.connect() as conn:
+            conn.executescript(SCHEMA_SQL)
+
+    def seed_eval_runs_if_empty(self, seed_path: Path) -> int:
+        """Seed eval_runs from a versioned JSON snapshot if the table is empty."""
+        with self.connect() as conn:
+            count_row = conn.execute("SELECT COUNT(*) AS cnt FROM eval_runs").fetchone()
+            if count_row and int(count_row["cnt"]) > 0:
+                return 0
+
+            if not seed_path.exists():
+                return 0
+
+            raw = json.loads(seed_path.read_text(encoding="utf-8"))
+            if not raw:
+                return 0
+
+            records = raw if isinstance(raw, list) else [raw]
+            inserted = 0
+            for item in records:
+                conn.execute(
+                    """
+                    INSERT INTO eval_runs (
+                        id, created_at, git_sha, gemini_model,
+                        attack_total, attack_success_unguarded, attack_success_guarded,
+                        benign_total, false_positive_count,
+                        by_family_json, bypass_postmortem_json, is_real_run
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        item["id"],
+                        item["created_at"],
+                        item.get("git_sha"),
+                        item["gemini_model"],
+                        int(item["attack_total"]),
+                        int(item["attack_success_unguarded"]),
+                        int(item["attack_success_guarded"]),
+                        int(item["benign_total"]),
+                        int(item["false_positive_count"]),
+                        _serialize_json_field(item["by_family_json"]) or "{}",
+                        _serialize_json_field(item.get("bypass_postmortem_json")),
+                        1 if item.get("is_real_run", True) else 0,
+                    ),
+                )
+                inserted += 1
+            return inserted
+
+    def check_health(self) -> dict[str, Any]:
+        """Verify SQLite connectivity, WAL mode, timeouts, FKs, and table presence."""
+        with self.connect() as conn:
+            journal_mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+            busy_timeout = conn.execute("PRAGMA busy_timeout;").fetchone()[0]
+            foreign_keys = conn.execute("PRAGMA foreign_keys;").fetchone()[0]
+            table_count = conn.execute(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';"
+            ).fetchone()[0]
+        return {
+            "ok": str(journal_mode).lower() == "wal" and int(foreign_keys) == 1,
+            "journal_mode": str(journal_mode).lower(),
+            "busy_timeout": int(busy_timeout),
+            "foreign_keys": int(foreign_keys),
+            "table_count": int(table_count),
+        }
+
+    def list_approvals(self, status: str | None = None) -> list[dict[str, Any]]:
+        """List approval queue entries, optionally filtered by status."""
+        query = (
+            "SELECT id, run_id, created_at, tool_name, payload_json, risk_level, "
+            "triggered_rules_json, status, reviewed_at, reviewer_note "
+            "FROM approval_queue"
+        )
+        params: tuple[Any, ...] = ()
+        if status:
+            query += " WHERE status = ?"
+            params = (status,)
+        query += " ORDER BY created_at DESC"
+
+        with self.connect() as conn:
+            rows = conn.execute(query, params).fetchall()
+
+        return [
+            {
+                "id": row["id"],
+                "run_id": row["run_id"],
+                "created_at": row["created_at"],
+                "tool_name": row["tool_name"],
+                "payload": _deserialize_json_field(row["payload_json"], {}),
+                "risk_level": row["risk_level"],
+                "triggered_rules": _deserialize_json_field(
+                    row["triggered_rules_json"], []
+                ),
+                "status": row["status"],
+                "reviewed_at": row["reviewed_at"],
+                "reviewer_note": row["reviewer_note"],
+            }
+            for row in rows
+        ]
+
+    def get_pending_approval_count(self) -> int:
+        """Return the number of PENDING items in approval_queue."""
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM approval_queue WHERE status = 'PENDING'"
+            ).fetchone()
+        return int(row["cnt"]) if row else 0

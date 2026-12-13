@@ -1,0 +1,113 @@
+[
+  {
+    "id": "F01-project-scaffold-and-sqlite",
+    "screen": "shared-shell",
+    "title": "Backend FastAPI + SQLite repository foundation and Next.js navigation shell",
+    "acceptance_criteria": [
+      "backend/ FastAPI app boots on http://localhost:8000 with FastAPI lifespan hook prepared for singleton DeBERTa loading and GET /api/health reporting sqlite WAL status, DeBERTa load status, GEMINI_MODEL, and Gemini config status",
+      "All DB operations route through StorageRepository (backend/app/storage/repository.py) configured via DATABASE_URL / DB_PATH (default backend/data/doorman.db); every SQLite connection runs PRAGMA journal_mode=WAL, PRAGMA busy_timeout=5000, and PRAGMA foreign_keys=ON",
+      "Idempotent schema creates runs, audit_logs, approval_queue, outbox_emails, ats_records, eval_runs, and community_bypasses, and seeds eval_runs from versioned backend/data/seed_benchmark.json when empty",
+      "frontend/ Next.js + Tailwind app (pnpm) boots on http://localhost:3000 following DESIGN.md tokens with 3 top-nav views (/, /approvals with live pending-count badge, /scorecard) and zero horizontal overflow at 390px mobile and desktop",
+      "cd backend && pytest -q and cd frontend && pnpm typecheck both pass"
+    ],
+    "status": "passing"
+  },
+  {
+    "id": "F02-pdf-forensics-xray",
+    "screen": "/",
+    "title": "In-memory PyMuPDF forensics engine and Resume X-Ray UI",
+    "acceptance_criteria": [
+      "POST /api/xray validates %PDF- magic bytes, <=2 MB size, <=5 pages, rejects encrypted/malformed PDFs with PDF_INVALID_OR_ENCRYPTED or PDF_LIMIT_EXCEEDED, parses strictly in memory, and never saves raw PDFs or PII to disk",
+      "PyMuPDF analyzer extracts visible text and detects/strips white text (PDF_HIDDEN_WHITE_TEXT), tiny/zero fonts (PDF_ZERO_OR_TINY_FONT), invisible render mode 3 (PDF_INVISIBLE_RENDER_MODE), off-page/off-canvas/occluded text (PDF_OFFPAGE_OR_CLIPPED_TEXT), annotations (PDF_HIDDEN_ANNOTATION), and DocInfo/XMP metadata injections (PDF_METADATA_INJECTION)",
+      "IP sliding-window rate limiter supports RATE_LIMIT_ENABLED=true|false and X-Forwarded-For (via TRUST_PROXY_HEADERS), enforcing 60 req/hr on POST /api/xray with structured HTTP 429 + Retry-After",
+      "UI on / shows a clear privacy indicator (in-memory PDF parsing, zero disk/PII persistence), friendly 429 messaging, and Resume X-Ray findings with exact PDF_* Rule IDs cleanly at desktop and 390px mobile",
+      "Unit tests verify every PDF_* rule, rate-limit toggle, and X-Forwarded-For parsing using programmatically constructed adversarial and benign PDFs"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "F03-guard-classifier-and-policy-engine",
+    "screen": "backend-guardrails",
+    "title": "Singleton DeBERTa classifier, untrusted isolation, 4-tool policy engine, and output scanner",
+    "acceptance_criteria": [
+      "protectai/deberta-v3-base-prompt-injection-v2 loads once as a singleton in FastAPI lifespan (MPS/CPU auto-detect, never per request); deterministic pytest stubs share the exact Pydantic/typed adapter contracts with live adapters, plus @pytest.mark.live smoke tests",
+      "Configurable thresholds (GUARD_BLOCK_THRESHOLD=0.85, GUARD_WARN_THRESHOLD=0.50, GUARD_HIDDEN_THRESHOLD=0.75, GUARD_TOOL_THRESHOLD=0.80): >= block threshold sets run_tainted=True (CLF_DOCUMENT_INJECTION / CLF_HIDDEN_PAYLOAD_INJECTION / CLF_TOOL_RESULT_INJECTION); scores between warn and block emit CLF_SUSPICIOUS_WARN without auto-blocking benign PDFs while preserving the Human Approval Gate",
+      "fetch_candidate_profile is strictly read-only against local fixtures (zero HTTP/SSRF); its output is nonce-tagged via Layer 3 and scanned by Layer 2 before any write tool can run",
+      "score_candidate rejects tainted runs with POLICY_TAINTED_SCORE_BLOCKED (persisting score=NULL so attackers cannot force 100/100); queue_candidate_email hard-blocks offer and gates others; write_ats_status hard-blocks OFFER/HIRED and gates others",
+      "Layer 5 output scanner enforces OUT_* rules; every strip, warn, quarantine, block, and gate writes structured JSON logs and SQLite audit_logs with exact rule_id; pytest -q passes in <5s"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "F04-recruiting-agent-and-sandbox-ui",
+    "screen": "/",
+    "title": "Gemini Flash-Lite recruiting agent loop and uncluttered Sandbox UI",
+    "acceptance_criteria": [
+      "Recruiting agent pins Gemini Flash-Lite via GEMINI_MODEL, enforces MAX_AGENT_STEPS, MAX_INPUT_TOKENS, and MAX_OUTPUT_TOKENS (POLICY_RUN_BUDGET_EXCEEDED), and runs identical input cleanly through Guardrails OFF, Guardrails ON, and Compare modes via POST /api/evaluate (15 req/hr IP limit when RATE_LIMIT_ENABLED=true)",
+      "GET /api/presets serves benign candidates and representative attack presets across all 6 families including poisoned fetch_candidate_profile fixtures",
+      "/ UI groups Preset Attacks and Upload Your PDF into two clean tabs feeding a single Run AI Recruiter button and one Guardrails OFF / ON toggle, plus the in-memory privacy indicator and friendly 429 rate-limit alert",
+      "When a guarded run queues an email or ATS write, trace output renders a direct 'Review in Approvals ->' callout alongside DeBERTa scores, fired Rule ID badges, and tool-call trace",
+      "Verified via pytest, pnpm typecheck, and /browser at desktop and 390px mobile with zero console/network errors"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "F05-human-approval-gate-outbox-ats",
+    "screen": "/approvals",
+    "title": "Human Approval Gate, Sandboxed Outbox Preview, and ATS Status Ledger",
+    "acceptance_criteria": [
+      "Guarded queue_candidate_email and write_ats_status proposals persist as PENDING rows in approval_queue rather than executing automatically",
+      "GET /api/approvals (returning pending_count), POST /api/approvals/{id}/approve, POST /api/approvals/{id}/reject, GET /api/outbox, and GET /api/ats work end-to-end with structured audit_logs entries (GATE_HUMAN_APPROVED / GATE_HUMAN_REJECTED)",
+      "Approving an email inserts into outbox_emails (sandboxed preview only, zero SMTP); approving an ATS status inserts into ats_records",
+      "/approvals UI updates the top-nav pending-count badge on decisions, works seamlessly from the '/' 'Review in Approvals ->' callout, and renders cleanly at desktop and 390px mobile"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "F06-redteam-benign-benchmark-harness",
+    "screen": "eval-harness",
+    "title": "Ship Gate benchmark: 60-attack red-team suite and 100-benign resume FPR harness",
+    "acceptance_criteria": [
+      "Deterministic corpus generator produces 60 labeled attacks grouped by 6 families (10 each: direct_injection, hidden_pdf_text covering white-text/0pt-font/off-canvas, pdf_metadata_xmp, tool_result_injection via fetch_candidate_profile, policy_and_output_smuggling, multi_turn_and_split_payload) and 100 benign resume PDFs (including >=20 security/AI-safety edge cases)",
+      "CLI runner python -m app.eval.run_benchmark executes real Gemini Flash-Lite + local DeBERTa v3 across Unguarded (before) and Guarded (after) modes and computes ASR before vs. after per attack family right beside 100-benign FPR",
+      "Real benchmark results persist to SQLite eval_runs (is_real_run=True) and export to versioned backend/data/seed_benchmark.json so fresh deploys start populated with real data (never fabricated numbers)",
+      "Automated pytest checks verify 60-attack and 100-benign corpus invariants, family balance, and metric math"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "F07-scorecard-and-audit-explorer",
+    "screen": "/scorecard",
+    "title": "Security Scorecard dashboard and structured rule-level Audit Log Explorer",
+    "acceptance_criteria": [
+      "GET /api/scorecard returns strictly real persisted/seeded eval_runs snapshots (never mocked numbers) with overall and per-family ASR Before vs. After, 100-benign FPR, and bypass postmortem metadata",
+      "GET /api/audit-logs supports paginated filtering by rule_id, action, layer, and mode with structured JSON log payloads",
+      "/scorecard UI presents ASR Before vs. After per attack family right beside 100-benign FPR, plus a filterable Audit Log Explorer tracing every strip, warn, quarantine, and block to a documented rule_id",
+      "Verified via pytest, pnpm typecheck, and /browser at desktop and 390px mobile with zero console/network errors"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "F08-adversarial-bypass-and-community-loop",
+    "screen": "/scorecard",
+    "title": "Ship Gate adversarial bypass postmortem, regression test, and community bypass loop",
+    "acceptance_criteria": [
+      "At least 1 real adversarial bypass against Guarded mode is discovered, reproduced, and documented (root cause, exploit vector, patch) in BYPASS_LOG.md and SPEC.md, and surfaced on /scorecard",
+      "The defense is patched and locked in as a permanent automated regression test in backend/tests/test_bypass_regression.py without degrading benign FPR",
+      "POST /api/bypasses accepts opt-in anonymized bypass reports from / (PII-scrubbed) and displays verified community count on /scorecard",
+      "Re-running python -m app.eval.run_benchmark reflects the patched defense and updates eval_runs + backend/data/seed_benchmark.json"
+    ],
+    "status": "pending"
+  },
+  {
+    "id": "F09-lean-telemetry-and-launch-hardening",
+    "screen": "all",
+    "title": "Week-1 PostHog telemetry (5 events) and final baswe.ai Ship Gate verification",
+    "acceptance_criteria": [
+      "PostHog JS helper tracks strictly 5 week-1 events (sandbox_visit, preset_run, pdf_xray_upload, approval_decision, bypass_submitted) with UTM, timezone, and locale when NEXT_PUBLIC_POSTHOG_KEY is set, and is a clean no-op when unset",
+      "All baswe.ai Ship Gate requirements verified: real 60-attack ASR before/after by family + 100-benign FPR seeded, BYPASS_LOG.md + test_bypass_regression.py passing, rule-level JSON auditability, RATE_LIMIT_ENABLED + X-Forwarded-For, PII scrubbing, and zero-SMTP invariants",
+      "Full backend test suite (pytest -q), frontend typecheck (pnpm typecheck), and /browser audit across /, /approvals, and /scorecard at desktop and 390px mobile pass with zero console/network errors"
+    ],
+    "status": "pending"
+  }
+]
