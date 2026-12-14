@@ -32,6 +32,7 @@ def _make_test_app(
         rate_limit_enabled=rate_limit_enabled,
         trust_proxy_headers=trust_proxy_headers,
         xray_rate_limit_per_hour=xray_limit,
+        load_deberta_on_startup=False,
     )
     return create_app(cfg)
 

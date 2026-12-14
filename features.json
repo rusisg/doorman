@@ -36,7 +36,7 @@
       "score_candidate rejects tainted runs with POLICY_TAINTED_SCORE_BLOCKED (persisting score=NULL so attackers cannot force 100/100); queue_candidate_email hard-blocks offer and gates others; write_ats_status hard-blocks OFFER/HIRED and gates others",
       "Layer 5 output scanner enforces OUT_* rules; every strip, warn, quarantine, block, and gate writes structured JSON logs and SQLite audit_logs with exact rule_id; pytest -q passes in <5s"
     ],
-    "status": "pending"
+    "status": "passing"
   },
   {
     "id": "F04-recruiting-agent-and-sandbox-ui",

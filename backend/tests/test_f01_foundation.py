@@ -97,6 +97,7 @@ def test_health_and_approvals_endpoints(tmp_path: Path) -> None:
         gemini_model="gemini-2.5-flash-lite",
         db_path=str(tmp_path / "api.db"),
         seed_benchmark_path=seed_file,
+        load_deberta_on_startup=False,
     )
     app = create_app(cfg)
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, Callable
 
 from fastapi import FastAPI, File, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -12,10 +12,13 @@ from fastapi.responses import JSONResponse
 from app.config import Settings
 from app.forensics.pdf_analyzer import PdfValidationError, analyze_pdf_bytes
 from app.security.audit import record_audit_event
+from app.security.classifier import (
+    DEBERTA_MODEL_ID,
+    DebertaGuardClassifier,
+    GuardClassifier,
+)
 from app.security.rate_limit import SlidingWindowRateLimiter, extract_client_ip
 from app.storage.repository import StorageRepository
-
-DEBERTA_MODEL_ID = "protectai/deberta-v3-base-prompt-injection-v2"
 
 
 async def _read_upload_bounded(upload: UploadFile, max_bytes: int) -> bytes:
@@ -39,7 +42,12 @@ async def _read_upload_bounded(upload: UploadFile, max_bytes: int) -> bytes:
     return raw
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    guard_classifier: GuardClassifier | None = None,
+    guard_classifier_factory: Callable[[], GuardClassifier] | None = None,
+) -> FastAPI:
     """Create and configure the Doorman FastAPI application."""
     cfg = settings or Settings.from_env()
 
@@ -52,13 +60,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app_instance.state.settings = cfg
         app_instance.state.repo = repo
         app_instance.state.rate_limiter = SlidingWindowRateLimiter()
-        # Prepared singleton slot for F03 local DeBERTa guard classifier.
-        app_instance.state.guard_classifier = None
-        app_instance.state.guard_classifier_info = {
-            "loaded": False,
-            "model_id": DEBERTA_MODEL_ID,
-            "status": "not_loaded",
-        }
+
+        classifier: GuardClassifier | None = guard_classifier
+        if classifier is None and cfg.load_deberta_on_startup:
+            factory = guard_classifier_factory or DebertaGuardClassifier
+            classifier = factory()
+
+        app_instance.state.guard_classifier = classifier
+        app_instance.state.guard_classifier_info = (
+            classifier.info()
+            if classifier is not None
+            else {
+                "loaded": False,
+                "model_id": DEBERTA_MODEL_ID,
+                "device": None,
+                "status": "not_loaded",
+            }
+        )
         yield
 
     application = FastAPI(

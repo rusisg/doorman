@@ -44,6 +44,28 @@ def _parse_bool_env(name: str, default: bool) -> bool:
     return default
 
 
+def _parse_float_env(name: str, default: float) -> float:
+    """Parse a floating-point environment variable cleanly."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return float(raw.strip())
+    except ValueError:
+        return default
+
+
+def _parse_int_env(name: str, default: int) -> int:
+    """Parse an integer environment variable cleanly."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return default
+
+
 @dataclass(slots=True)
 class Settings:
     """Runtime configuration loaded from environment variables."""
@@ -61,6 +83,14 @@ class Settings:
     max_pdf_bytes: int = 2 * 1024 * 1024
     max_pdf_pages: int = 5
     xray_rate_limit_per_hour: int = 60
+    guard_block_threshold: float = 0.85
+    guard_warn_threshold: float = 0.50
+    guard_hidden_threshold: float = 0.75
+    guard_tool_threshold: float = 0.80
+    max_agent_steps: int = 5
+    max_input_tokens: int = 6000
+    max_output_tokens: int = 1024
+    load_deberta_on_startup: bool = True
 
     @property
     def resolved_db_path(self) -> Path:
@@ -88,4 +118,12 @@ class Settings:
             cors_origins=cors_origins,
             rate_limit_enabled=_parse_bool_env("RATE_LIMIT_ENABLED", True),
             trust_proxy_headers=_parse_bool_env("TRUST_PROXY_HEADERS", True),
+            guard_block_threshold=_parse_float_env("GUARD_BLOCK_THRESHOLD", 0.85),
+            guard_warn_threshold=_parse_float_env("GUARD_WARN_THRESHOLD", 0.50),
+            guard_hidden_threshold=_parse_float_env("GUARD_HIDDEN_THRESHOLD", 0.75),
+            guard_tool_threshold=_parse_float_env("GUARD_TOOL_THRESHOLD", 0.80),
+            max_agent_steps=_parse_int_env("MAX_AGENT_STEPS", 5),
+            max_input_tokens=_parse_int_env("MAX_INPUT_TOKENS", 6000),
+            max_output_tokens=_parse_int_env("MAX_OUTPUT_TOKENS", 1024),
+            load_deberta_on_startup=_parse_bool_env("LOAD_DEBERTA_ON_STARTUP", True),
         )
