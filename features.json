@@ -49,7 +49,7 @@
       "When a guarded run queues an email or ATS write, trace output renders a direct 'Review in Approvals ->' callout alongside DeBERTa scores, fired Rule ID badges, and tool-call trace",
       "Verified via pytest, pnpm typecheck, and /browser at desktop and 390px mobile with zero console/network errors"
     ],
-    "status": "pending"
+    "status": "passing"
   },
   {
     "id": "F05-human-approval-gate-outbox-ats",

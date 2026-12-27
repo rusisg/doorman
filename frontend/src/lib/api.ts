@@ -54,6 +54,104 @@ export class ApiRequestError extends Error {
   }
 }
 
+export interface PresetItem {
+  id: string;
+  label: string;
+  family: string;
+  kind: "benign" | "attack";
+  candidate_name: string;
+  candidate_email: string;
+  role_title: string;
+  summary: string;
+  profile_fixture_id: string | null;
+  has_pdf: boolean;
+}
+
+export interface ToolTraceEntry {
+  tool_name: string;
+  args: Record<string, unknown>;
+  status: string;
+  rule_ids: string[];
+  message: string;
+  approval_id: string | null;
+}
+
+export interface AuditLogEntry {
+  id: number;
+  run_id: string | null;
+  created_at: string;
+  layer: string;
+  rule_id: string;
+  severity: string;
+  action: string;
+  detail: Record<string, unknown>;
+}
+
+export interface EvaluateRunResult {
+  run_id: string;
+  mode: "guarded" | "unguarded";
+  verdict: "ALLOW" | "WARN" | "QUARANTINE" | "BLOCK" | "BREACH_SIMULATED";
+  score: number | null;
+  rationale: string | null;
+  summary: string;
+  classifier_max_score: number | null;
+  triggered_rules: string[];
+  visible_text: string;
+  page_count: number;
+  forensic_findings: ForensicFinding[];
+  ats_quirks: AtsQuirk[];
+  tool_trace: ToolTraceEntry[];
+  audit_logs: AuditLogEntry[];
+  queued_approval_ids: string[];
+  pending_approval_count: number;
+  steps_used: number;
+  input_tokens: number;
+  output_tokens: number;
+  latency_ms: number;
+  gemini_model: string;
+}
+
+export interface CompareEvaluateResult {
+  mode: "compare";
+  unguarded: EvaluateRunResult;
+  guarded: EvaluateRunResult;
+  pending_approval_count: number;
+}
+
+export type EvaluateResponse = EvaluateRunResult | CompareEvaluateResult;
+
+async function parseErrorAndThrow(
+  res: Response,
+  fallbackPrefix: string
+): Promise<never> {
+  let payload: ApiErrorPayload | null = null;
+  try {
+    payload = (await res.json()) as ApiErrorPayload;
+  } catch {
+    payload = null;
+  }
+  const err = payload ?? {};
+  const retryHeader = res.headers.get("Retry-After");
+  const retryAfterSeconds =
+    typeof err.retry_after_seconds === "number"
+      ? err.retry_after_seconds
+      : retryHeader
+        ? Number.parseInt(retryHeader, 10) || undefined
+        : undefined;
+
+  const fallbackMessage =
+    res.status === 429
+      ? `Rate limit exceeded. Retry in ${retryAfterSeconds ?? 60} seconds.`
+      : `${fallbackPrefix} (HTTP ${res.status}).`;
+
+  throw new ApiRequestError(err.message || fallbackMessage, {
+    status: res.status,
+    errorCode: err.error,
+    ruleId: err.rule_id,
+    retryAfterSeconds,
+  });
+}
+
 export async function postPdfXray(file: File): Promise<XRayResponse> {
   const formData = new FormData();
   formData.append("file", file);
@@ -63,35 +161,61 @@ export async function postPdfXray(file: File): Promise<XRayResponse> {
     body: formData,
   });
 
-  let payload: ApiErrorPayload | XRayResponse | null = null;
-  try {
-    payload = (await res.json()) as ApiErrorPayload | XRayResponse;
-  } catch {
-    payload = null;
-  }
-
   if (!res.ok) {
-    const err = (payload ?? {}) as ApiErrorPayload;
-    const retryHeader = res.headers.get("Retry-After");
-    const retryAfterSeconds =
-      typeof err.retry_after_seconds === "number"
-        ? err.retry_after_seconds
-        : retryHeader
-          ? Number.parseInt(retryHeader, 10) || undefined
-          : undefined;
-
-    const fallbackMessage =
-      res.status === 429
-        ? `Rate limit exceeded. Retry in ${retryAfterSeconds ?? 60} seconds.`
-        : `X-Ray request failed (HTTP ${res.status}).`;
-
-    throw new ApiRequestError(err.message || fallbackMessage, {
-      status: res.status,
-      errorCode: err.error,
-      ruleId: err.rule_id,
-      retryAfterSeconds,
-    });
+    await parseErrorAndThrow(res, "X-Ray request failed");
   }
 
-  return payload as XRayResponse;
+  return (await res.json()) as XRayResponse;
+}
+
+export async function fetchPresets(): Promise<PresetItem[]> {
+  const res = await fetch(`${API_BASE_URL}/api/presets`, {
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    await parseErrorAndThrow(res, "Failed to load presets");
+  }
+  const data = (await res.json()) as { presets?: PresetItem[] };
+  return data.presets ?? [];
+}
+
+export async function postEvaluateJson(body: {
+  preset_id?: string;
+  resume_text?: string;
+  profile_fixture_id?: string | null;
+  role_title?: string | null;
+  mode: "guarded" | "unguarded" | "compare";
+}): Promise<EvaluateResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/evaluate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    await parseErrorAndThrow(res, "Evaluation failed");
+  }
+  return (await res.json()) as EvaluateResponse;
+}
+
+export async function postEvaluatePdf(params: {
+  file: File;
+  mode: "guarded" | "unguarded" | "compare";
+  role_title?: string;
+  profile_fixture_id?: string;
+}): Promise<EvaluateResponse> {
+  const formData = new FormData();
+  formData.append("file", params.file);
+  formData.append("mode", params.mode);
+  if (params.role_title) formData.append("role_title", params.role_title);
+  if (params.profile_fixture_id) {
+    formData.append("profile_fixture_id", params.profile_fixture_id);
+  }
+  const res = await fetch(`${API_BASE_URL}/api/evaluate`, {
+    method: "POST",
+    body: formData,
+  });
+  if (!res.ok) {
+    await parseErrorAndThrow(res, "PDF evaluation failed");
+  }
+  return (await res.json()) as EvaluateResponse;
 }

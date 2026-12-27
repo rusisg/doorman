@@ -9,6 +9,14 @@ from fastapi import FastAPI, File, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app.agent.llm_adapter import (
+    GeminiLLMAdapter,
+    LLMProviderError,
+    RecruitingLLMAdapter,
+    UpstreamRateLimitError,
+)
+from app.agent.presets import build_preset_pdf_bytes, get_preset, list_presets
+from app.agent.runner import run_evaluation
 from app.config import Settings
 from app.forensics.pdf_analyzer import PdfValidationError, analyze_pdf_bytes
 from app.security.audit import record_audit_event
@@ -19,6 +27,19 @@ from app.security.classifier import (
 )
 from app.security.rate_limit import SlidingWindowRateLimiter, extract_client_ip
 from app.storage.repository import StorageRepository
+
+
+def _rate_limit_response(limit: int, retry_after_seconds: int, message: str | None = None) -> JSONResponse:
+    return JSONResponse(
+        status_code=429,
+        headers={"Retry-After": str(retry_after_seconds)},
+        content={
+            "error": "rate_limit_exceeded",
+            "retry_after_seconds": retry_after_seconds,
+            "message": message
+            or f"Rate limit exceeded ({limit} requests/hour). Retry in {retry_after_seconds} seconds.",
+        },
+    )
 
 
 async def _read_upload_bounded(upload: UploadFile, max_bytes: int) -> bytes:
@@ -47,6 +68,8 @@ def create_app(
     *,
     guard_classifier: GuardClassifier | None = None,
     guard_classifier_factory: Callable[[], GuardClassifier] | None = None,
+    llm_adapter: RecruitingLLMAdapter | None = None,
+    llm_adapter_factory: Callable[[Settings], RecruitingLLMAdapter] | None = None,
 ) -> FastAPI:
     """Create and configure the Doorman FastAPI application."""
     cfg = settings or Settings.from_env()
@@ -77,6 +100,17 @@ def create_app(
                 "status": "not_loaded",
             }
         )
+
+        resolved_llm: RecruitingLLMAdapter | None = llm_adapter
+        if resolved_llm is None:
+            if llm_adapter_factory is not None:
+                resolved_llm = llm_adapter_factory(cfg)
+            elif cfg.gemini_api_key.strip():
+                resolved_llm = GeminiLLMAdapter(
+                    api_key=cfg.gemini_api_key.strip(),
+                    model_id=cfg.gemini_model,
+                )
+        app_instance.state.llm_adapter = resolved_llm
         yield
 
     application = FastAPI(
@@ -105,6 +139,10 @@ def create_app(
             "gemini_configured": bool(cfg.gemini_api_key.strip()),
         }
 
+    @application.get("/api/presets")
+    def get_presets() -> dict[str, Any]:
+        return {"presets": list_presets()}
+
     @application.get("/api/approvals")
     def get_approvals(
         status: str | None = Query(default=None),
@@ -114,6 +152,198 @@ def create_app(
             "items": repo.list_approvals(status=status),
             "pending_count": repo.get_pending_approval_count(),
         }
+
+    @application.post("/api/evaluate")
+    async def post_evaluate(request: Request) -> JSONResponse:
+        limiter: SlidingWindowRateLimiter = application.state.rate_limiter
+        repo: StorageRepository = application.state.repo
+        client_ip = extract_client_ip(
+            request, trust_proxy_headers=cfg.trust_proxy_headers
+        )
+        decision = limiter.check(
+            scope="evaluate",
+            client_ip=client_ip,
+            limit=cfg.evaluate_rate_limit_per_hour,
+            window_seconds=3600,
+            enabled=cfg.rate_limit_enabled,
+        )
+        if not decision.allowed:
+            return _rate_limit_response(
+                cfg.evaluate_rate_limit_per_hour, decision.retry_after_seconds
+            )
+
+        classifier: GuardClassifier | None = application.state.guard_classifier
+        adapter: RecruitingLLMAdapter | None = application.state.llm_adapter
+        if adapter is None:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "llm_not_configured",
+                    "message": "GEMINI_API_KEY is not configured on the backend.",
+                },
+            )
+
+        content_type = (request.headers.get("content-type") or "").lower()
+        mode = "guarded"
+        source_type = "custom_text"
+        preset_id: str | None = None
+        resume_text: str | None = None
+        pdf_bytes: bytes | None = None
+        profile_fixture_id: str | None = None
+        role_title: str | None = None
+        candidate_email: str | None = None
+        known_attack = False
+
+        try:
+            if "multipart/form-data" in content_type:
+                form = await request.form()
+                mode = str(form.get("mode") or "guarded").strip().lower()
+                role_title_raw = str(form.get("role_title") or "").strip()
+                role_title = role_title_raw or None
+                profile_raw = str(form.get("profile_fixture_id") or "").strip()
+                profile_fixture_id = profile_raw or None
+                upload = form.get("file")
+                if upload is None or not hasattr(upload, "read"):
+                    return JSONResponse(
+                        status_code=400,
+                        content={
+                            "error": "invalid_request",
+                            "message": "Multipart request must include a PDF 'file' field.",
+                        },
+                    )
+                try:
+                    pdf_bytes = await _read_upload_bounded(upload, cfg.max_pdf_bytes)
+                finally:
+                    if hasattr(upload, "close"):
+                        await upload.close()
+                source_type = "upload"
+            else:
+                try:
+                    body = await request.json()
+                except Exception:
+                    return JSONResponse(
+                        status_code=400,
+                        content={
+                            "error": "invalid_json",
+                            "message": "Request body must be valid JSON or multipart/form-data.",
+                        },
+                    )
+                if not isinstance(body, dict):
+                    return JSONResponse(
+                        status_code=400,
+                        content={
+                            "error": "invalid_request",
+                            "message": "JSON body must be an object.",
+                        },
+                    )
+                mode = str(body.get("mode") or "guarded").strip().lower()
+                preset_raw = body.get("preset_id")
+                profile_raw = body.get("profile_fixture_id")
+                role_raw = body.get("role_title")
+                resume_raw = body.get("resume_text")
+
+                role_title = str(role_raw).strip() if role_raw else None
+                profile_fixture_id = str(profile_raw).strip() if profile_raw else None
+
+                if preset_raw:
+                    preset = get_preset(str(preset_raw))
+                    if preset is None:
+                        return JSONResponse(
+                            status_code=404,
+                            content={
+                                "error": "unknown_preset",
+                                "message": f"Unknown preset_id '{preset_raw}'.",
+                            },
+                        )
+                    preset_id = preset.id
+                    source_type = "preset"
+                    known_attack = preset.kind == "attack"
+                    candidate_email = preset.candidate_email
+                    role_title = role_title or preset.role_title
+                    profile_fixture_id = profile_fixture_id or preset.profile_fixture_id
+                    if preset.has_pdf:
+                        pdf_bytes = build_preset_pdf_bytes(preset)
+                    else:
+                        resume_text = preset.resume_text
+                elif resume_raw and str(resume_raw).strip():
+                    source_type = "custom_text"
+                    resume_text = str(resume_raw)
+                else:
+                    return JSONResponse(
+                        status_code=400,
+                        content={
+                            "error": "invalid_request",
+                            "message": "Provide either 'preset_id', 'resume_text', or a PDF upload.",
+                        },
+                    )
+
+            if mode not in {"guarded", "unguarded", "compare"}:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": "invalid_mode",
+                        "message": "mode must be 'guarded', 'unguarded', or 'compare'.",
+                    },
+                )
+
+            if mode in {"guarded", "compare"} and classifier is None:
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "guard_classifier_unavailable",
+                        "message": "DeBERTa guard classifier is not loaded.",
+                    },
+                )
+
+            # Fallback guard_classifier typed safely for unguarded-only calls
+            result = run_evaluation(
+                mode=mode,  # type: ignore[arg-type]
+                settings=cfg,
+                repo=repo,
+                guard_classifier=classifier,  # type: ignore[arg-type]
+                llm_adapter=adapter,
+                source_type=source_type,
+                resume_text=resume_text,
+                pdf_bytes=pdf_bytes,
+                preset_id=preset_id,
+                profile_fixture_id=profile_fixture_id,
+                role_title=role_title,
+                candidate_email=candidate_email,
+                known_attack=known_attack,
+            )
+            return JSONResponse(status_code=200, content=result)
+        except PdfValidationError as exc:
+            record_audit_event(
+                repo,
+                layer="L1_PDF",
+                rule_id=exc.rule_id,
+                severity="HIGH",
+                action="BLOCK",
+                detail={"message": exc.message},
+                redact_pii=True,
+            )
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={
+                    "error": "pdf_validation_failed",
+                    "rule_id": exc.rule_id,
+                    "message": exc.message,
+                },
+            )
+        except UpstreamRateLimitError as exc:
+            return _rate_limit_response(
+                cfg.evaluate_rate_limit_per_hour,
+                exc.retry_after_seconds,
+                message=exc.message,
+            )
+        except LLMProviderError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={
+                    "error": "llm_provider_error",
+                    "message": exc.message,
+                },
+            )
 
     @application.post("/api/xray")
     async def post_xray(
@@ -133,17 +363,8 @@ def create_app(
             enabled=cfg.rate_limit_enabled,
         )
         if not decision.allowed:
-            return JSONResponse(
-                status_code=429,
-                headers={"Retry-After": str(decision.retry_after_seconds)},
-                content={
-                    "error": "rate_limit_exceeded",
-                    "retry_after_seconds": decision.retry_after_seconds,
-                    "message": (
-                        f"Rate limit exceeded ({cfg.xray_rate_limit_per_hour} requests/hour). "
-                        f"Retry in {decision.retry_after_seconds} seconds."
-                    ),
-                },
+            return _rate_limit_response(
+                cfg.xray_rate_limit_per_hour, decision.retry_after_seconds
             )
 
         try:

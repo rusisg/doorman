@@ -1,5 +1,5 @@
-import { ResumeXRay } from "@/components/ResumeXRay";
+import { SandboxWorkbench } from "@/components/SandboxWorkbench";
 
 export default function SandboxPage() {
-  return <ResumeXRay />;
+  return <SandboxWorkbench />;
 }

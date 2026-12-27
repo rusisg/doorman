@@ -35,7 +35,14 @@ export function TopNav() {
     }
 
     fetchPendingCount();
-    return () => controller.abort();
+    const handleRefresh = () => {
+      fetchPendingCount();
+    };
+    window.addEventListener("doorman:approvals-updated", handleRefresh);
+    return () => {
+      controller.abort();
+      window.removeEventListener("doorman:approvals-updated", handleRefresh);
+    };
   }, [pathname]);
 
   const navItems = [

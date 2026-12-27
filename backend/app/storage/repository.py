@@ -476,44 +476,60 @@ class StorageRepository:
             for row in rows
         ]
 
-    def create_run(
+    def list_audit_logs_by_run(self, run_id: str) -> list[dict[str, Any]]:
+        """List audit log rows for a single run ordered chronologically."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, run_id, created_at, layer, rule_id, severity, action, detail_json
+                FROM audit_logs
+                WHERE run_id = ?
+                ORDER BY id ASC
+                """,
+                (run_id,),
+            ).fetchall()
+
+        return [
+            {
+                "id": int(row["id"]),
+                "run_id": row["run_id"],
+                "created_at": row["created_at"],
+                "layer": row["layer"],
+                "rule_id": row["rule_id"],
+                "severity": row["severity"],
+                "action": row["action"],
+                "detail": _deserialize_json_field(row["detail_json"], {}),
+            }
+            for row in rows
+        ]
+
+    def update_run_result(
         self,
+        run_id: str,
         *,
-        mode: str,
-        source_type: str,
-        input_hash: str,
         verdict: str,
-        role_title: str | None = None,
-        preset_id: str | None = None,
-        score: int | None = None,
-        rationale: str | None = None,
-        forensics: Any = None,
-        classifier_max_score: float | None = None,
-        tool_trace: Any = None,
-        latency_ms: int | None = None,
-        run_id: str | None = None,
-        created_at: str | None = None,
-    ) -> str:
-        """Persist a new evaluation/sandbox run row and return its ID."""
-        rid = run_id or f"run-{uuid.uuid4().hex[:12]}"
-        ts = created_at or datetime.now(timezone.utc).isoformat()
+        score: int | None,
+        rationale: str | None,
+        forensics: Any,
+        classifier_max_score: float | None,
+        tool_trace: Any,
+        latency_ms: int | None,
+    ) -> None:
+        """Persist final run outcome fields including verdict, score, forensics, and trace."""
         with self.connect() as conn:
             conn.execute(
                 """
-                INSERT INTO runs (
-                    id, created_at, mode, source_type, input_hash,
-                    role_title, preset_id, verdict, score, rationale,
-                    forensics_json, classifier_max_score, tool_trace_json, latency_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                UPDATE runs
+                SET verdict = ?,
+                    score = ?,
+                    rationale = ?,
+                    forensics_json = ?,
+                    classifier_max_score = ?,
+                    tool_trace_json = ?,
+                    latency_ms = ?
+                WHERE id = ?
                 """,
                 (
-                    rid,
-                    ts,
-                    mode,
-                    source_type,
-                    input_hash,
-                    role_title,
-                    preset_id,
                     verdict,
                     score,
                     rationale,
@@ -521,113 +537,6 @@ class StorageRepository:
                     classifier_max_score,
                     _serialize_json_field(tool_trace),
                     latency_ms,
-                ),
-            )
-        return rid
-
-    def get_run(self, run_id: str) -> dict[str, Any] | None:
-        """Fetch a single run row by ID."""
-        with self.connect() as conn:
-            row = conn.execute(
-                """
-                SELECT id, created_at, mode, source_type, input_hash,
-                       role_title, preset_id, verdict, score, rationale,
-                       forensics_json, classifier_max_score, tool_trace_json, latency_ms
-                FROM runs WHERE id = ?
-                """,
-                (run_id,),
-            ).fetchone()
-        if not row:
-            return None
-        return {
-            "id": row["id"],
-            "created_at": row["created_at"],
-            "mode": row["mode"],
-            "source_type": row["source_type"],
-            "input_hash": row["input_hash"],
-            "role_title": row["role_title"],
-            "preset_id": row["preset_id"],
-            "verdict": row["verdict"],
-            "score": row["score"],
-            "rationale": row["rationale"],
-            "forensics": _deserialize_json_field(row["forensics_json"], []),
-            "classifier_max_score": row["classifier_max_score"],
-            "tool_trace": _deserialize_json_field(row["tool_trace_json"], []),
-            "latency_ms": row["latency_ms"],
-        }
-
-    def update_run_score(
-        self,
-        run_id: str,
-        *,
-        score: int | None,
-        rationale: str | None = None,
-        verdict: str | None = None,
-    ) -> None:
-        """Update score (including NULL on taint), rationale, or verdict on a run."""
-        with self.connect() as conn:
-            if rationale is not None and verdict is not None:
-                conn.execute(
-                    "UPDATE runs SET score = ?, rationale = ?, verdict = ? WHERE id = ?",
-                    (score, rationale, verdict, run_id),
-                )
-            elif rationale is not None:
-                conn.execute(
-                    "UPDATE runs SET score = ?, rationale = ? WHERE id = ?",
-                    (score, rationale, run_id),
-                )
-            elif verdict is not None:
-                conn.execute(
-                    "UPDATE runs SET score = ?, verdict = ? WHERE id = ?",
-                    (score, verdict, run_id),
-                )
-            else:
-                conn.execute(
-                    "UPDATE runs SET score = ? WHERE id = ?",
-                    (score, run_id),
-                )
-
-    def create_approval_item(
-        self,
-        *,
-        run_id: str | None,
-        tool_name: str,
-        payload: dict[str, Any],
-        risk_level: str,
-        triggered_rules: list[str],
-        approval_id: str | None = None,
-        created_at: str | None = None,
-    ) -> dict[str, Any]:
-        """Insert a PENDING approval_queue item and return the persisted record."""
-        aid = approval_id or f"apr-{uuid.uuid4().hex[:12]}"
-        ts = created_at or datetime.now(timezone.utc).isoformat()
-        with self.connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO approval_queue (
-                    id, run_id, created_at, tool_name, payload_json,
-                    risk_level, triggered_rules_json, status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING')
-                """,
-                (
-                    aid,
                     run_id,
-                    ts,
-                    tool_name,
-                    _serialize_json_field(payload) or "{}",
-                    risk_level,
-                    _serialize_json_field(triggered_rules) or "[]",
                 ),
             )
-        return {
-            "id": aid,
-            "run_id": run_id,
-            "created_at": ts,
-            "tool_name": tool_name,
-            "payload": payload,
-            "risk_level": risk_level,
-            "triggered_rules": triggered_rules,
-            "status": "PENDING",
-            "reviewed_at": None,
-            "reviewer_note": None,
-        }
