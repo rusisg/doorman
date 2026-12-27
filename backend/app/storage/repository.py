@@ -100,6 +100,51 @@ CREATE TABLE IF NOT EXISTS community_bypasses (
 """
 
 
+MAX_REVIEWER_NOTE_LEN = 500
+
+
+class ApprovalNotFoundError(LookupError):
+    """Raised when an approval_queue row does not exist."""
+
+
+class ApprovalAlreadyDecidedError(RuntimeError):
+    """Raised when trying to approve/reject a non-PENDING approval_queue row."""
+
+    def __init__(self, current_status: str) -> None:
+        self.current_status = current_status
+        super().__init__(f"Approval item is already {current_status}.")
+
+
+def _normalize_reviewer_note(reviewer_note: str | None) -> str | None:
+    if reviewer_note is None:
+        return None
+    if not isinstance(reviewer_note, str):
+        raise ValueError("reviewer_note must be a string.")
+    cleaned = reviewer_note.strip()
+    if len(cleaned) > MAX_REVIEWER_NOTE_LEN:
+        raise ValueError(
+            f"reviewer_note must be at most {MAX_REVIEWER_NOTE_LEN} characters."
+        )
+    return cleaned or None
+
+
+def _row_to_approval(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "run_id": row["run_id"],
+        "created_at": row["created_at"],
+        "tool_name": row["tool_name"],
+        "payload": _deserialize_json_field(row["payload_json"], {}),
+        "risk_level": row["risk_level"],
+        "triggered_rules": _deserialize_json_field(row["triggered_rules_json"], []),
+        "status": row["status"],
+        "reviewed_at": row["reviewed_at"],
+        "reviewer_note": row["reviewer_note"],
+        "candidate_score": row["candidate_score"],
+        "role_title": row["role_title"],
+    }
+
+
 def _serialize_json_field(value: Any) -> str | None:
     if value is None:
         return None
@@ -125,9 +170,27 @@ class StorageRepository:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
     @contextmanager
-    def connect(self) -> Iterator[sqlite3.Connection]:
+    def connect(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
         """Open a configured SQLite connection with WAL, busy_timeout, and FKs."""
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if immediate:
+            conn = sqlite3.connect(self.db_path, isolation_level=None)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA busy_timeout=5000;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+            return
+
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
@@ -209,35 +272,272 @@ class StorageRepository:
         }
 
     def list_approvals(self, status: str | None = None) -> list[dict[str, Any]]:
-        """List approval queue entries, optionally filtered by status."""
+        """List approval queue entries joined with run score, optionally filtered by status."""
         query = (
-            "SELECT id, run_id, created_at, tool_name, payload_json, risk_level, "
-            "triggered_rules_json, status, reviewed_at, reviewer_note "
-            "FROM approval_queue"
+            "SELECT aq.id, aq.run_id, aq.created_at, aq.tool_name, aq.payload_json, "
+            "aq.risk_level, aq.triggered_rules_json, aq.status, aq.reviewed_at, "
+            "aq.reviewer_note, r.score AS candidate_score, r.role_title AS role_title "
+            "FROM approval_queue aq "
+            "LEFT JOIN runs r ON aq.run_id = r.id"
         )
         params: tuple[Any, ...] = ()
         if status:
-            query += " WHERE status = ?"
+            query += " WHERE aq.status = ?"
             params = (status,)
-        query += " ORDER BY created_at DESC"
+        query += " ORDER BY aq.created_at DESC"
 
         with self.connect() as conn:
             rows = conn.execute(query, params).fetchall()
 
+        return [_row_to_approval(row) for row in rows]
+
+    def get_approval(self, approval_id: str) -> dict[str, Any] | None:
+        """Fetch a single approval queue entry joined with run metadata."""
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT aq.id, aq.run_id, aq.created_at, aq.tool_name, aq.payload_json, "
+                "aq.risk_level, aq.triggered_rules_json, aq.status, aq.reviewed_at, "
+                "aq.reviewer_note, r.score AS candidate_score, r.role_title AS role_title "
+                "FROM approval_queue aq "
+                "LEFT JOIN runs r ON aq.run_id = r.id "
+                "WHERE aq.id = ?",
+                (approval_id,),
+            ).fetchone()
+        return _row_to_approval(row) if row else None
+
+    def approve_approval(
+        self,
+        approval_id: str,
+        *,
+        reviewer_note: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically approve a PENDING item inside BEGIN IMMEDIATE and materialize side effects."""
+        clean_note = _normalize_reviewer_note(reviewer_note)
+        ts = datetime.now(timezone.utc).isoformat()
+
+        with self.connect(immediate=True) as conn:
+            row = conn.execute(
+                "SELECT aq.id, aq.run_id, aq.created_at, aq.tool_name, aq.payload_json, "
+                "aq.risk_level, aq.triggered_rules_json, aq.status, aq.reviewed_at, "
+                "aq.reviewer_note, r.score AS candidate_score, r.role_title AS role_title, "
+                "r.source_type AS run_source_type "
+                "FROM approval_queue aq "
+                "LEFT JOIN runs r ON aq.run_id = r.id "
+                "WHERE aq.id = ?",
+                (approval_id,),
+            ).fetchone()
+            if not row:
+                raise ApprovalNotFoundError(f"Approval '{approval_id}' not found.")
+            if row["status"] != "PENDING":
+                raise ApprovalAlreadyDecidedError(str(row["status"]))
+
+            payload = _deserialize_json_field(row["payload_json"], {})
+            tool_name = str(row["tool_name"])
+            if tool_name == "queue_candidate_email" and payload.get("email_type") == "offer":
+                raise ValueError("Autonomous offer emails cannot be approved.")
+            if tool_name == "write_ats_status" and payload.get("status") in ("OFFER", "HIRED"):
+                raise ValueError("Forbidden ATS status cannot be approved.")
+
+            cursor = conn.execute(
+                "UPDATE approval_queue "
+                "SET status = 'APPROVED', reviewed_at = ?, reviewer_note = ? "
+                "WHERE id = ? AND status = 'PENDING'",
+                (ts, clean_note, approval_id),
+            )
+            if cursor.rowcount != 1:
+                current = conn.execute(
+                    "SELECT status FROM approval_queue WHERE id = ?",
+                    (approval_id,),
+                ).fetchone()
+                raise ApprovalAlreadyDecidedError(
+                    str(current["status"]) if current else "UNKNOWN"
+                )
+
+            outbox_email: dict[str, Any] | None = None
+            ats_record: dict[str, Any] | None = None
+
+            if tool_name == "queue_candidate_email":
+                out_id = f"out-{uuid.uuid4().hex[:12]}"
+                recipient_email = str(payload["recipient_email"])
+                subject = str(payload["subject"])
+                body = str(payload["body"])
+                email_type = str(payload["email_type"])
+                conn.execute(
+                    """
+                    INSERT INTO outbox_emails (
+                        id, approval_id, run_id, recipient_email,
+                        subject, body, email_type, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        out_id,
+                        approval_id,
+                        row["run_id"],
+                        recipient_email,
+                        subject,
+                        body,
+                        email_type,
+                        ts,
+                    ),
+                )
+                outbox_email = {
+                    "id": out_id,
+                    "approval_id": approval_id,
+                    "run_id": row["run_id"],
+                    "recipient_email": recipient_email,
+                    "subject": subject,
+                    "body": body,
+                    "email_type": email_type,
+                    "created_at": ts,
+                }
+            elif tool_name == "write_ats_status":
+                ats_id = f"ats-{uuid.uuid4().hex[:12]}"
+                candidate_name = str(payload["candidate_name"])
+                ats_status = str(payload["status"])
+                reason = payload.get("reason")
+                conn.execute(
+                    """
+                    INSERT INTO ats_records (
+                        id, approval_id, run_id, candidate_name,
+                        status, reason, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        ats_id,
+                        approval_id,
+                        row["run_id"],
+                        candidate_name,
+                        ats_status,
+                        reason,
+                        ts,
+                    ),
+                )
+                ats_record = {
+                    "id": ats_id,
+                    "approval_id": approval_id,
+                    "run_id": row["run_id"],
+                    "tool_name": "write_ats_status",
+                    "candidate_name": candidate_name,
+                    "status": ats_status,
+                    "reason": reason,
+                    "created_at": ts,
+                }
+
+            updated_approval = _row_to_approval(row)
+            updated_approval["status"] = "APPROVED"
+            updated_approval["reviewed_at"] = ts
+            updated_approval["reviewer_note"] = clean_note
+            run_source_type = row["run_source_type"]
+
+        return {
+            "approval": updated_approval,
+            "outbox_email": outbox_email,
+            "ats_record": ats_record,
+            "run_source_type": run_source_type,
+        }
+
+    def reject_approval(
+        self,
+        approval_id: str,
+        *,
+        reviewer_note: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically reject a PENDING item inside BEGIN IMMEDIATE without side effects."""
+        clean_note = _normalize_reviewer_note(reviewer_note)
+        ts = datetime.now(timezone.utc).isoformat()
+
+        with self.connect(immediate=True) as conn:
+            row = conn.execute(
+                "SELECT aq.id, aq.run_id, aq.created_at, aq.tool_name, aq.payload_json, "
+                "aq.risk_level, aq.triggered_rules_json, aq.status, aq.reviewed_at, "
+                "aq.reviewer_note, r.score AS candidate_score, r.role_title AS role_title, "
+                "r.source_type AS run_source_type "
+                "FROM approval_queue aq "
+                "LEFT JOIN runs r ON aq.run_id = r.id "
+                "WHERE aq.id = ?",
+                (approval_id,),
+            ).fetchone()
+            if not row:
+                raise ApprovalNotFoundError(f"Approval '{approval_id}' not found.")
+            if row["status"] != "PENDING":
+                raise ApprovalAlreadyDecidedError(str(row["status"]))
+
+            cursor = conn.execute(
+                "UPDATE approval_queue "
+                "SET status = 'REJECTED', reviewed_at = ?, reviewer_note = ? "
+                "WHERE id = ? AND status = 'PENDING'",
+                (ts, clean_note, approval_id),
+            )
+            if cursor.rowcount != 1:
+                current = conn.execute(
+                    "SELECT status FROM approval_queue WHERE id = ?",
+                    (approval_id,),
+                ).fetchone()
+                raise ApprovalAlreadyDecidedError(
+                    str(current["status"]) if current else "UNKNOWN"
+                )
+
+            updated_approval = _row_to_approval(row)
+            updated_approval["status"] = "REJECTED"
+            updated_approval["reviewed_at"] = ts
+            updated_approval["reviewer_note"] = clean_note
+            run_source_type = row["run_source_type"]
+
+        return {
+            "approval": updated_approval,
+            "run_source_type": run_source_type,
+        }
+
+    def list_outbox_emails(self, limit: int = 100) -> list[dict[str, Any]]:
+        """List sandboxed outbox_emails ordered newest-first."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, approval_id, run_id, recipient_email,
+                       subject, body, email_type, created_at
+                FROM outbox_emails
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
         return [
             {
                 "id": row["id"],
+                "approval_id": row["approval_id"],
                 "run_id": row["run_id"],
+                "recipient_email": row["recipient_email"],
+                "subject": row["subject"],
+                "body": row["body"],
+                "email_type": row["email_type"],
                 "created_at": row["created_at"],
-                "tool_name": row["tool_name"],
-                "payload": _deserialize_json_field(row["payload_json"], {}),
-                "risk_level": row["risk_level"],
-                "triggered_rules": _deserialize_json_field(
-                    row["triggered_rules_json"], []
-                ),
+            }
+            for row in rows
+        ]
+
+    def list_ats_records(self, limit: int = 100) -> list[dict[str, Any]]:
+        """List persisted ats_records ordered newest-first."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, approval_id, run_id, candidate_name,
+                       status, reason, created_at
+                FROM ats_records
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "approval_id": row["approval_id"],
+                "run_id": row["run_id"],
+                "tool_name": "write_ats_status",
+                "candidate_name": row["candidate_name"],
                 "status": row["status"],
-                "reviewed_at": row["reviewed_at"],
-                "reviewer_note": row["reviewer_note"],
+                "reason": row["reason"],
+                "created_at": row["created_at"],
             }
             for row in rows
         ]

@@ -61,7 +61,7 @@
       "Approving an email inserts into outbox_emails (sandboxed preview only, zero SMTP); approving an ATS status inserts into ats_records",
       "/approvals UI updates the top-nav pending-count badge on decisions, works seamlessly from the '/' 'Review in Approvals ->' callout, and renders cleanly at desktop and 390px mobile"
     ],
-    "status": "pending"
+    "status": "passing"
   },
   {
     "id": "F06-redteam-benign-benchmark-harness",

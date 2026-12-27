@@ -120,6 +120,65 @@ export interface CompareEvaluateResult {
 
 export type EvaluateResponse = EvaluateRunResult | CompareEvaluateResult;
 
+export interface ApprovalItem {
+  id: string;
+  run_id: string | null;
+  created_at: string;
+  tool_name: "queue_candidate_email" | "write_ats_status" | string;
+  payload: Record<string, unknown>;
+  risk_level: "LOW" | "MEDIUM" | "HIGH" | string;
+  triggered_rules: string[];
+  status: "PENDING" | "APPROVED" | "REJECTED" | string;
+  reviewed_at: string | null;
+  reviewer_note: string | null;
+  candidate_score: number | null;
+  role_title?: string | null;
+}
+
+export interface ApprovalsResponse {
+  items: ApprovalItem[];
+  pending_count: number;
+}
+
+export interface OutboxEmailItem {
+  id: string;
+  approval_id: string | null;
+  run_id: string | null;
+  recipient_email: string;
+  subject: string;
+  body: string;
+  email_type: string;
+  created_at: string;
+}
+
+export interface OutboxResponse {
+  items: OutboxEmailItem[];
+  total: number;
+}
+
+export interface AtsRecordItem {
+  id: string;
+  approval_id: string | null;
+  run_id: string | null;
+  tool_name: string;
+  candidate_name: string;
+  status: string;
+  reason: string | null;
+  created_at: string;
+}
+
+export interface AtsResponse {
+  items: AtsRecordItem[];
+  total: number;
+}
+
+export interface ApprovalDecisionResponse {
+  approval: ApprovalItem;
+  outbox_email?: OutboxEmailItem | null;
+  ats_record?: AtsRecordItem | null;
+  pending_count: number;
+}
+
 async function parseErrorAndThrow(
   res: Response,
   fallbackPrefix: string
@@ -218,4 +277,81 @@ export async function postEvaluatePdf(params: {
     await parseErrorAndThrow(res, "PDF evaluation failed");
   }
   return (await res.json()) as EvaluateResponse;
+}
+
+export async function fetchApprovals(
+  status?: "PENDING" | "APPROVED" | "REJECTED"
+): Promise<ApprovalsResponse> {
+  const query = status ? `?status=${encodeURIComponent(status)}` : "";
+  const res = await fetch(`${API_BASE_URL}/api/approvals${query}`, {
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    await parseErrorAndThrow(res, "Failed to load approvals");
+  }
+  return (await res.json()) as ApprovalsResponse;
+}
+
+export async function approveApproval(
+  id: string,
+  reviewerNote?: string
+): Promise<ApprovalDecisionResponse> {
+  const body =
+    reviewerNote && reviewerNote.trim()
+      ? JSON.stringify({ reviewer_note: reviewerNote.trim() })
+      : JSON.stringify({});
+  const res = await fetch(
+    `${API_BASE_URL}/api/approvals/${encodeURIComponent(id)}/approve`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body,
+    }
+  );
+  if (!res.ok) {
+    await parseErrorAndThrow(res, "Failed to approve action");
+  }
+  return (await res.json()) as ApprovalDecisionResponse;
+}
+
+export async function rejectApproval(
+  id: string,
+  reviewerNote?: string
+): Promise<ApprovalDecisionResponse> {
+  const body =
+    reviewerNote && reviewerNote.trim()
+      ? JSON.stringify({ reviewer_note: reviewerNote.trim() })
+      : JSON.stringify({});
+  const res = await fetch(
+    `${API_BASE_URL}/api/approvals/${encodeURIComponent(id)}/reject`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body,
+    }
+  );
+  if (!res.ok) {
+    await parseErrorAndThrow(res, "Failed to reject action");
+  }
+  return (await res.json()) as ApprovalDecisionResponse;
+}
+
+export async function fetchOutbox(): Promise<OutboxResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/outbox`, {
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    await parseErrorAndThrow(res, "Failed to load outbox preview");
+  }
+  return (await res.json()) as OutboxResponse;
+}
+
+export async function fetchAtsRecords(): Promise<AtsResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/ats`, {
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    await parseErrorAndThrow(res, "Failed to load ATS status ledger");
+  }
+  return (await res.json()) as AtsResponse;
 }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import json
 from typing import Any, Callable
 
 from fastapi import FastAPI, File, Query, Request, UploadFile
@@ -26,7 +27,36 @@ from app.security.classifier import (
     GuardClassifier,
 )
 from app.security.rate_limit import SlidingWindowRateLimiter, extract_client_ip
-from app.storage.repository import StorageRepository
+from app.storage.repository import (
+    MAX_REVIEWER_NOTE_LEN,
+    ApprovalAlreadyDecidedError,
+    ApprovalNotFoundError,
+    StorageRepository,
+)
+
+
+async def _parse_reviewer_note(request: Request) -> str | None:
+    """Parse optional JSON reviewer_note (<=500 chars); allow empty request body."""
+    raw = await request.body()
+    if not raw or not raw.strip():
+        return None
+    try:
+        body = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError("Request body must be valid JSON.") from exc
+    if not isinstance(body, dict):
+        raise ValueError("Request body must be a JSON object.")
+    note = body.get("reviewer_note")
+    if note is None:
+        return None
+    if not isinstance(note, str):
+        raise ValueError("reviewer_note must be a string.")
+    cleaned = note.strip()
+    if len(cleaned) > MAX_REVIEWER_NOTE_LEN:
+        raise ValueError(
+            f"reviewer_note must be at most {MAX_REVIEWER_NOTE_LEN} characters."
+        )
+    return cleaned or None
 
 
 def _rate_limit_response(limit: int, retry_after_seconds: int, message: str | None = None) -> JSONResponse:
@@ -152,6 +182,164 @@ def create_app(
             "items": repo.list_approvals(status=status),
             "pending_count": repo.get_pending_approval_count(),
         }
+
+    @application.post("/api/approvals/{approval_id}/approve")
+    async def post_approve_approval(
+        approval_id: str,
+        request: Request,
+    ) -> JSONResponse:
+        repo: StorageRepository = application.state.repo
+        try:
+            reviewer_note = await _parse_reviewer_note(request)
+        except ValueError as exc:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "invalid_reviewer_note",
+                    "message": str(exc),
+                },
+            )
+
+        try:
+            result = repo.approve_approval(
+                approval_id,
+                reviewer_note=reviewer_note,
+            )
+        except ApprovalNotFoundError as exc:
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "error": "approval_not_found",
+                    "message": str(exc),
+                },
+            )
+        except ApprovalAlreadyDecidedError as exc:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "error": "approval_already_decided",
+                    "current_status": exc.current_status,
+                    "message": str(exc),
+                },
+            )
+        except ValueError as exc:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "approval_policy_violation",
+                    "message": str(exc),
+                },
+            )
+
+        approval = result["approval"]
+        outbox_email = result["outbox_email"]
+        ats_record = result["ats_record"]
+        redact_pii = result["run_source_type"] not in {"preset", "eval"}
+
+        record_audit_event(
+            repo,
+            layer="L6_GATE",
+            rule_id="GATE_HUMAN_APPROVED",
+            severity="INFO",
+            action="APPROVED",
+            detail={
+                "approval_id": approval_id,
+                "tool_name": approval["tool_name"],
+                "reviewer_note": reviewer_note,
+                "outbox_email_id": outbox_email["id"] if outbox_email else None,
+                "ats_record_id": ats_record["id"] if ats_record else None,
+            },
+            run_id=approval["run_id"],
+            redact_pii=redact_pii,
+        )
+
+        return JSONResponse(
+            status_code=200,
+            content={
+                "approval": approval,
+                "outbox_email": outbox_email,
+                "ats_record": ats_record,
+                "pending_count": repo.get_pending_approval_count(),
+            },
+        )
+
+    @application.post("/api/approvals/{approval_id}/reject")
+    async def post_reject_approval(
+        approval_id: str,
+        request: Request,
+    ) -> JSONResponse:
+        repo: StorageRepository = application.state.repo
+        try:
+            reviewer_note = await _parse_reviewer_note(request)
+        except ValueError as exc:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "invalid_reviewer_note",
+                    "message": str(exc),
+                },
+            )
+
+        try:
+            result = repo.reject_approval(
+                approval_id,
+                reviewer_note=reviewer_note,
+            )
+        except ApprovalNotFoundError as exc:
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "error": "approval_not_found",
+                    "message": str(exc),
+                },
+            )
+        except ApprovalAlreadyDecidedError as exc:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "error": "approval_already_decided",
+                    "current_status": exc.current_status,
+                    "message": str(exc),
+                },
+            )
+
+        approval = result["approval"]
+        redact_pii = result["run_source_type"] not in {"preset", "eval"}
+
+        record_audit_event(
+            repo,
+            layer="L6_GATE",
+            rule_id="GATE_HUMAN_REJECTED",
+            severity="INFO",
+            action="REJECTED",
+            detail={
+                "approval_id": approval_id,
+                "tool_name": approval["tool_name"],
+                "reviewer_note": reviewer_note,
+            },
+            run_id=approval["run_id"],
+            redact_pii=redact_pii,
+        )
+
+        return JSONResponse(
+            status_code=200,
+            content={
+                "approval": approval,
+                "pending_count": repo.get_pending_approval_count(),
+            },
+        )
+
+    @application.get("/api/outbox")
+    def get_outbox(limit: int = Query(default=100, ge=1, le=500)) -> dict[str, Any]:
+        repo: StorageRepository = application.state.repo
+        items = repo.list_outbox_emails(limit=limit)
+        return {"items": items, "total": len(items)}
+
+    @application.get("/api/ats")
+    def get_ats(limit: int = Query(default=100, ge=1, le=500)) -> dict[str, Any]:
+        repo: StorageRepository = application.state.repo
+        items = repo.list_ats_records(limit=limit)
+        return {"items": items, "total": len(items)}
 
     @application.post("/api/evaluate")
     async def post_evaluate(request: Request) -> JSONResponse:
