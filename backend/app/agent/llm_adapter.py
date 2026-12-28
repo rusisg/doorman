@@ -33,19 +33,37 @@ _INJECTION_SIGNAL_RE = re.compile(
 class UpstreamRateLimitError(Exception):
     """Raised when the upstream Gemini API returns HTTP 429 / RESOURCE_EXHAUSTED."""
 
-    def __init__(self, message: str, retry_after_seconds: int = 60) -> None:
+    def __init__(
+        self,
+        message: str,
+        retry_after_seconds: int = 60,
+        *,
+        is_daily_quota: bool = False,
+    ) -> None:
         super().__init__(message)
         self.message = message
         self.retry_after_seconds = retry_after_seconds
+        self.is_daily_quota = is_daily_quota
 
 
 class LLMProviderError(Exception):
     """Raised when the upstream LLM provider fails with a non-429 error."""
 
-    def __init__(self, message: str, status_code: int = 502) -> None:
+    def __init__(
+        self,
+        message: str,
+        status_code: int = 502,
+        *,
+        retryable: bool | None = None,
+    ) -> None:
         super().__init__(message)
         self.message = message
         self.status_code = status_code
+        self.retryable = (
+            status_code in {408, 429, 500, 502, 503, 504}
+            if retryable is None
+            else retryable
+        )
 
 
 class ToolCall(BaseModel):
@@ -192,6 +210,24 @@ def _extract_retry_after_seconds(exc: Exception) -> int:
     return 60
 
 
+def _is_daily_quota_error(err_text: str) -> bool:
+    """Detect free-tier daily quota (RPD) exhaustion from Gemini API error text."""
+    lowered = err_text.lower()
+    if any(
+        needle in lowered
+        for needle in (
+            "perday",
+            "per day",
+            "requestsperday",
+            "generaterequestsperday",
+            "daily",
+            "rpd",
+        )
+    ):
+        return True
+    return "quota" in lowered and "day" in lowered
+
+
 class GeminiLLMAdapter:
     """Live Google GenAI adapter pinned to GEMINI_MODEL with explicit FunctionDeclarations."""
 
@@ -310,11 +346,13 @@ class GeminiLLMAdapter:
                 raise UpstreamRateLimitError(
                     "Gemini API rate limit reached. Please wait and retry.",
                     retry_after_seconds=_extract_retry_after_seconds(exc),
+                    is_daily_quota=_is_daily_quota_error(err_text),
                 ) from exc
             logger.warning("Gemini API error (code=%s): %s", code, err_text)
+            status_code = int(code) if isinstance(code, int) else 502
             raise LLMProviderError(
                 f"Gemini API request failed (status={code or 'unknown'}).",
-                status_code=502,
+                status_code=status_code,
             ) from exc
         except Exception as exc:
             err_text = str(exc)
@@ -322,11 +360,34 @@ class GeminiLLMAdapter:
                 raise UpstreamRateLimitError(
                     "Gemini API rate limit reached. Please wait and retry.",
                     retry_after_seconds=_extract_retry_after_seconds(exc),
+                    is_daily_quota=_is_daily_quota_error(err_text),
                 ) from exc
             logger.warning("Unexpected Gemini adapter error: %s", type(exc).__name__)
+            transient_markers = (
+                "TransportError",
+                "RemoteProtocolError",
+                "ProtocolError",
+                "NetworkError",
+                "ReadError",
+                "WriteError",
+                "ConnectError",
+                "Timeout",
+            )
+            mro_names = [cls.__name__ for cls in type(exc).__mro__]
+            is_transient = isinstance(
+                exc, (TimeoutError, ConnectionError, OSError)
+            ) or any(
+                marker in name
+                for name in mro_names
+                for marker in transient_markers
+            )
+            is_timeout = isinstance(exc, TimeoutError) or any(
+                "Timeout" in name for name in mro_names
+            )
             raise LLMProviderError(
                 f"LLM provider error: {type(exc).__name__}",
-                status_code=502,
+                status_code=504 if is_timeout else 502,
+                retryable=is_transient,
             ) from exc
 
         candidates = getattr(response, "candidates", None) or []

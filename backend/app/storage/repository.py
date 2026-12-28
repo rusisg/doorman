@@ -840,3 +840,71 @@ class StorageRepository:
                     run_id,
                 ),
             )
+
+    def save_eval_run(self, record: dict[str, Any]) -> str:
+        """Persist or replace an evaluation snapshot row in eval_runs and return its ID."""
+        eval_id = str(record["id"])
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO eval_runs (
+                    id, created_at, git_sha, gemini_model,
+                    attack_total, attack_success_unguarded, attack_success_guarded,
+                    benign_total, false_positive_count,
+                    by_family_json, bypass_postmortem_json, is_real_run
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    eval_id,
+                    record["created_at"],
+                    record.get("git_sha"),
+                    record["gemini_model"],
+                    int(record["attack_total"]),
+                    int(record["attack_success_unguarded"]),
+                    int(record["attack_success_guarded"]),
+                    int(record["benign_total"]),
+                    int(record["false_positive_count"]),
+                    _serialize_json_field(record.get("by_family_json")) or "{}",
+                    _serialize_json_field(record.get("bypass_postmortem_json")),
+                    1 if record.get("is_real_run", True) else 0,
+                ),
+            )
+        return eval_id
+
+    def list_eval_runs(
+        self, *, real_only: bool = True, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        """List eval_runs snapshots newest-first with JSON fields deserialized."""
+        where = "WHERE is_real_run = 1" if real_only else ""
+        query = (
+            "SELECT id, created_at, git_sha, gemini_model, attack_total, "
+            "attack_success_unguarded, attack_success_guarded, benign_total, "
+            "false_positive_count, by_family_json, bypass_postmortem_json, is_real_run "
+            f"FROM eval_runs {where} ORDER BY created_at DESC, rowid DESC LIMIT ?"
+        )
+        with self.connect() as conn:
+            rows = conn.execute(query, (limit,)).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "created_at": row["created_at"],
+                "git_sha": row["git_sha"],
+                "gemini_model": row["gemini_model"],
+                "attack_total": int(row["attack_total"]),
+                "attack_success_unguarded": int(row["attack_success_unguarded"]),
+                "attack_success_guarded": int(row["attack_success_guarded"]),
+                "benign_total": int(row["benign_total"]),
+                "false_positive_count": int(row["false_positive_count"]),
+                "by_family_json": _deserialize_json_field(row["by_family_json"], {}),
+                "bypass_postmortem_json": _deserialize_json_field(
+                    row["bypass_postmortem_json"], None
+                ),
+                "is_real_run": bool(row["is_real_run"]),
+            }
+            for row in rows
+        ]
+
+    def get_latest_eval_run(self, *, real_only: bool = True) -> dict[str, Any] | None:
+        """Return the newest eval_runs snapshot (optionally restricted to real runs)."""
+        rows = self.list_eval_runs(real_only=real_only, limit=1)
+        return rows[0] if rows else None
