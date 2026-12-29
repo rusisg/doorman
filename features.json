@@ -102,12 +102,13 @@
   {
     "id": "F09-lean-telemetry-and-launch-hardening",
     "screen": "all",
-    "title": "Week-1 PostHog telemetry (5 events) and final baswe.ai Ship Gate verification",
+    "title": "Privacy-first PostHog telemetry (6 PII-free events) and final baswe.ai Ship Gate hardening",
     "acceptance_criteria": [
-      "PostHog JS helper tracks strictly 5 week-1 events (sandbox_visit, preset_run, pdf_xray_upload, approval_decision, bypass_submitted) with UTM, timezone, and locale when NEXT_PUBLIC_POSTHOG_KEY is set, and is a clean no-op when unset",
-      "All baswe.ai Ship Gate requirements verified: real 60-attack ASR before/after by family + 100-benign FPR seeded, BYPASS_LOG.md + test_bypass_regression.py passing, rule-level JSON auditability, RATE_LIMIT_ENABLED + X-Forwarded-For, PII scrubbing, and zero-SMTP invariants",
-      "Full backend test suite (pytest -q), frontend typecheck (pnpm typecheck), and /browser audit across /, /approvals, and /scorecard at desktop and 390px mobile pass with zero console/network errors"
+      "PostHog JS helper (posthog-js via instrumentation-client.ts + SSR-safe wrapper) initializes only when NEXT_PUBLIC_POSTHOG_KEY is set (silent no-op when unset), disables session replay and autocapture, and emits strictly 6 coarse PII-free events (sandbox_run, compare_run, xray_run, approval_decided, bypass_reported, scorecard_viewed) with timezone, locale, and capped UTM params",
+      "Launch polish and hardening in place: monochrome Gallery Print /favicon.ico returns HTTP 200, SWE-safe Markdown stripping cleans raw **...**/__...__/headings/backticks in verdict summaries without corrupting C#/snake_case/RULE_IDS, CORS and security headers verified on backend and frontend, clean .env.example templates committed without secrets, and README.md updated with real F06 metrics and BYP-01..03 highlights",
+      "All baswe.ai Ship Gate requirements verified: real 60-attack ASR before/after by family (15.0% -> 0.0%) + 100-benign FPR (1.0%) seeded from seed_benchmark.json, BYPASS_LOG.md + test_bypass_regression.py passing, rule-level JSON auditability, RATE_LIMIT_ENABLED + X-Forwarded-For, PII scrubbing, and zero-SMTP invariants",
+      "Full backend test suite (pytest -q <5s), frontend typecheck + production build (pnpm typecheck && pnpm build), and /browser audit across /, /approvals, and /scorecard at 1280x800 and 390x844 pass with zero console/network errors (including zero /favicon.ico 404s) and 0px horizontal overflow"
     ],
-    "status": "pending"
+    "status": "passing"
   }
 ]

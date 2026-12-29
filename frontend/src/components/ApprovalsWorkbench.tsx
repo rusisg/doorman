@@ -13,6 +13,7 @@ import {
   type AtsRecordItem,
   type OutboxEmailItem,
 } from "@/lib/api";
+import { trackEvent } from "@/lib/telemetry";
 
 const MAX_REVIEWER_NOTE_LEN = 500;
 
@@ -94,12 +95,18 @@ export function ApprovalsWorkbench() {
     setInFlightById((prev) => ({ ...prev, [id]: decision }));
 
     const note = notesById[id] ?? "";
+    const targetItem = pendingItems.find((item) => item.id === id);
     try {
       if (decision === "approve") {
         await approveApproval(id, note);
       } else {
         await rejectApproval(id, note);
       }
+      trackEvent("approval_decided", {
+        decision: decision === "approve" ? "approved" : "rejected",
+        tool_name: targetItem?.tool_name ?? "unknown",
+        risk_level: targetItem?.risk_level ?? "UNKNOWN",
+      });
       setNotesById((prev) => {
         const next = { ...prev };
         delete next[id];

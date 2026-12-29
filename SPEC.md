@@ -6,7 +6,7 @@ Doorman is a zero-login security sandbox and evaluation harness demonstrating de
 
 ### Tech Stack
 - **Backend (`backend/`)**: Python 3.11+, FastAPI, Uvicorn, PyMuPDF (`pymupdf`), `google-genai` (Gemini Flash-Lite pinned via `GEMINI_MODEL`), HuggingFace `transformers` + PyTorch (`protectai/deberta-v3-base-prompt-injection-v2`, MPS/CPU auto-detect, loaded once in FastAPI lifespan), built-in `sqlite3`, `pytest`.
-- **Frontend (`frontend/`)**: Next.js (App Router, TypeScript), Tailwind CSS, `pnpm`, PostHog JS (free tier, 5 week-1 events only; silent no-op if key unset).
+- **Frontend (`frontend/`)**: Next.js (App Router, TypeScript), Tailwind CSS, `pnpm`, PostHog JS (free tier, 6 coarse PII-free events only; session replay & autocapture disabled; silent no-op if key unset).
 - **Persistence**: Single local SQLite database configured via `DATABASE_URL` / `DB_PATH` (default `backend/data/doorman.db`) accessed exclusively through `backend/app/storage/repository.py`, with WAL concurrency and startup seeding from versioned real benchmark fixtures (`backend/data/seed_benchmark.json`).
 - **Local Dev Ports**: Backend `http://localhost:8000`, Frontend `http://localhost:3000`.
 
@@ -62,7 +62,8 @@ Candidate PDF / Attack Preset / Custom Resume
 | `MAX_OUTPUT_TOKENS` | `1024` | Hard per-run output token ceiling |
 | `RATE_LIMIT_ENABLED` | `true` | Set `false` for local dev or shared university/demo Wi-Fi |
 | `TRUST_PROXY_HEADERS` | `true` | Parse `X-Forwarded-For` cleanly behind reverse proxies |
-| `NEXT_PUBLIC_POSTHOG_KEY` | `(optional)` | PostHog project key for 5 week-1 events (silent no-op if unset) |
+| `NEXT_PUBLIC_POSTHOG_KEY` | `(optional)` | PostHog project key for 6 coarse PII-free events (silent no-op if unset) |
+| `NEXT_PUBLIC_POSTHOG_HOST` | `https://us.i.posthog.com` | Optional PostHog ingest host override |
 
 ---
 
@@ -226,12 +227,13 @@ Doorman is **not shippable** until all 5 proof criteria pass with real evidence:
 - **Live Integration & Benchmark (`pytest -m live` / `python -m app.eval.run_benchmark`)**: Runs real **Gemini Flash-Lite** (`google-genai`, pinned via `GEMINI_MODEL`) and real local **DeBERTa v3** (`transformers`/PyTorch) across the 60+100 corpus, persists timestamped results (`is_real_run=True`) to `eval_runs` in SQLite, and exports `backend/data/seed_benchmark.json`. `/scorecard` must display only real CLI benchmark results—never fabricated or mocked numbers.
 
 ### Lean Week-1 Telemetry (PostHog Free Tier)
-Track strictly 5 events (only when `NEXT_PUBLIC_POSTHOG_KEY` is present; silent no-op otherwise), attaching UTM params, timezone, and locale:
-1. `sandbox_visit`
-2. `preset_run`
-3. `pdf_xray_upload`
-4. `approval_decision`
-5. `bypass_submitted`
+Track strictly 6 coarse, PII-free events (only when `NEXT_PUBLIC_POSTHOG_KEY` is present; silent no-op otherwise), with session replay, autocapture, automatic pageview capture, and persistent cookies disabled so zero resume text, filenames, candidate names, reviewer notes, or bypass payloads ever leave the browser. Attaches coarse `timezone`, `locale`, and capped (`<=64` chars) `utm_*` params:
+1. `sandbox_run`
+2. `compare_run`
+3. `xray_run`
+4. `approval_decided`
+5. `bypass_reported`
+6. `scorecard_viewed`
 
 ---
 

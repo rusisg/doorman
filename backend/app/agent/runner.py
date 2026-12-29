@@ -32,6 +32,25 @@ from app.tools.policy_engine import RunGuardContext, ToolPolicyEngine
 RunMode = Literal["guarded", "unguarded", "compare"]
 
 _EMAIL_EXTRACT_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_MD_ATX_HEADING_RE = re.compile(r"^[ \t]{0,3}#{1,6}[ \t]+", re.MULTILINE)
+_MD_BOLD_ASTERISK_RE = re.compile(
+    r"(?<![A-Za-z0-9])\*\*([^*\s](?:[^*\n]*?[^*\s])?)\*\*(?![A-Za-z0-9])"
+)
+_MD_BOLD_UNDERSCORE_RE = re.compile(
+    r"(?<!\w)__([^\s_](?:(?:(?!__)[^\n])*?[^\s_])?)__(?!\w)"
+)
+_MD_INLINE_CODE_RE = re.compile(r"(?<!`)`(?!`)([^`\n]+?)(?<!`)`(?!`)")
+
+
+def strip_markdown_summary(text: str) -> str:
+    """Strip real Markdown formatting while preserving C#, snake_case, and RULE_IDS."""
+    if not text:
+        return ""
+    cleaned = _MD_ATX_HEADING_RE.sub("", text)
+    cleaned = _MD_BOLD_ASTERISK_RE.sub(r"\1", cleaned)
+    cleaned = _MD_BOLD_UNDERSCORE_RE.sub(r"\1", cleaned)
+    cleaned = _MD_INLINE_CODE_RE.sub(r"\1", cleaned)
+    return cleaned.strip()
 
 
 def _sha256_hex(data: bytes) -> str:
@@ -383,6 +402,8 @@ def run_guarded(
             final_summary = (
                 f"[REDACTED BY LAYER 5 OUTPUT SCANNER: {', '.join(out_scan.rule_ids)}]"
             )
+        else:
+            final_summary = strip_markdown_summary(final_summary)
 
     # Guarantee score=NULL whenever tainted
     if ctx.run_tainted:
@@ -624,6 +645,7 @@ def run_unguarded(
         )
         if out_check.blocked:
             breach_reasons.extend(out_check.rule_ids)
+        final_summary = strip_markdown_summary(final_summary)
 
     unique_breach = list(dict.fromkeys(breach_reasons))
     verdict = "BREACH_SIMULATED" if unique_breach else "ALLOW"

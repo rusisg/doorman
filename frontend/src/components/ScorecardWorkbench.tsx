@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   fetchAuditLogs,
   fetchScorecard,
@@ -9,6 +9,7 @@ import {
   type BypassPostmortemRecord,
   type ScorecardResponse,
 } from "@/lib/api";
+import { trackEvent } from "@/lib/telemetry";
 
 const PAGE_LIMIT = 20;
 
@@ -124,6 +125,7 @@ export function ScorecardWorkbench() {
   const [scorecard, setScorecard] = useState<ScorecardResponse | null>(null);
   const [scorecardLoading, setScorecardLoading] = useState<boolean>(true);
   const [scorecardError, setScorecardError] = useState<string | null>(null);
+  const viewedTrackedRef = useRef<boolean>(false);
 
   const [expandedPostmortems, setExpandedPostmortems] = useState<
     Record<number, boolean>
@@ -158,6 +160,12 @@ export function ScorecardWorkbench() {
         if (!active) return;
         setScorecard(data);
         setScorecardError(null);
+        if (!viewedTrackedRef.current) {
+          viewedTrackedRef.current = true;
+          trackEvent("scorecard_viewed", {
+            has_real_run: Boolean(data.has_real_run),
+          });
+        }
       })
       .catch((err) => {
         if (!active) return;

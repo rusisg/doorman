@@ -17,6 +17,8 @@ import {
   type PresetItem,
   type XRayResponse,
 } from "@/lib/api";
+import { formatPlainSummary } from "@/lib/format";
+import { trackEvent } from "@/lib/telemetry";
 
 type InputTab = "preset" | "pdf";
 type MobilePane = "visible" | "hidden";
@@ -243,6 +245,21 @@ export function SandboxWorkbench() {
       setMobilePane(
         primaryRun.forensic_findings.length > 0 ? "hidden" : "visible"
       );
+      if (response.mode === "compare") {
+        trackEvent("compare_run", {
+          input_source: inputTab,
+          unguarded_verdict: response.unguarded.verdict,
+          guarded_verdict: response.guarded.verdict,
+          ...(inputTab === "preset" ? { preset_id: selectedPresetId } : {}),
+        });
+      } else {
+        trackEvent("sandbox_run", {
+          input_source: inputTab,
+          mode: response.mode,
+          verdict: response.verdict,
+          ...(inputTab === "preset" ? { preset_id: selectedPresetId } : {}),
+        });
+      }
       window.dispatchEvent(new Event("doorman:approvals-updated"));
     } catch (err) {
       setEvalResult(null);
@@ -262,6 +279,10 @@ export function SandboxWorkbench() {
       const data = await postPdfXray(selectedFile);
       setXrayOnlyResult(data);
       setMobilePane(data.forensic_findings.length > 0 ? "hidden" : "visible");
+      trackEvent("xray_run", {
+        findings_count: data.forensic_findings.length,
+        page_count: data.page_count,
+      });
     } catch (err) {
       setXrayOnlyResult(null);
       mapError(err, "Unable to reach Doorman X-Ray backend.");
@@ -310,6 +331,10 @@ export function SandboxWorkbench() {
       setBypassReceipt(receipt);
       setBypassPayload("");
       setBypassNotes("");
+      trackEvent("bypass_reported", {
+        attack_family: bypassFamily,
+        linked_to_run: Boolean(guardedRun),
+      });
     } catch (err) {
       if (err instanceof ApiRequestError) {
         const suffix =
@@ -821,7 +846,7 @@ export function SandboxWorkbench() {
 
             {inspectRun.summary && (
               <p className="mt-3 break-words font-sans text-[14px] leading-[1.6] text-[var(--ink-primary)]">
-                {inspectRun.summary}
+                {formatPlainSummary(inspectRun.summary)}
               </p>
             )}
           </section>
