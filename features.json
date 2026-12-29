@@ -73,7 +73,7 @@
       "Real benchmark results persist to SQLite eval_runs (is_real_run=True) and export to versioned backend/data/seed_benchmark.json so fresh deploys start populated with real data (never fabricated numbers)",
       "Automated pytest checks verify 60-attack and 100-benign corpus invariants, family balance, and metric math"
     ],
-    "status": "pending"
+    "status": "passing"
   },
   {
     "id": "F07-scorecard-and-audit-explorer",
