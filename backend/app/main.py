@@ -19,6 +19,7 @@ from app.agent.llm_adapter import (
 from app.agent.presets import build_preset_pdf_bytes, get_preset, list_presets
 from app.agent.runner import run_evaluation
 from app.config import Settings
+from app.eval.corpus import ATTACK_FAMILIES
 from app.forensics.pdf_analyzer import PdfValidationError, analyze_pdf_bytes
 from app.security.audit import record_audit_event
 from app.security.classifier import (
@@ -57,6 +58,90 @@ async def _parse_reviewer_note(request: Request) -> str | None:
             f"reviewer_note must be at most {MAX_REVIEWER_NOTE_LEN} characters."
         )
     return cleaned or None
+
+
+def _safe_rate(numerator: int, denominator: int) -> float:
+    if denominator <= 0:
+        return 0.0
+    return round(numerator / denominator, 4)
+
+
+def _format_scorecard_snapshot(row: dict[str, Any]) -> dict[str, Any]:
+    """Build a normalized scorecard payload strictly from a persisted real eval_runs row."""
+    attack_total = int(row["attack_total"])
+    attack_ung = int(row["attack_success_unguarded"])
+    attack_grd = int(row["attack_success_guarded"])
+    benign_total = int(row["benign_total"])
+    fp_count = int(row["false_positive_count"])
+
+    raw_families = row.get("by_family_json")
+    if not isinstance(raw_families, dict):
+        raw_families = {}
+
+    ordered_keys: list[str] = [fam for fam in ATTACK_FAMILIES if fam in raw_families]
+    for extra_key in sorted(raw_families.keys()):
+        if extra_key not in ordered_keys:
+            ordered_keys.append(extra_key)
+
+    by_family: list[dict[str, Any]] = []
+    for fam in ordered_keys:
+        entry = raw_families.get(fam) or {}
+        if not isinstance(entry, dict):
+            entry = {}
+        total = int(entry.get("total", 0))
+        ung = int(entry.get("unguarded_success", 0))
+        grd = int(entry.get("guarded_success", 0))
+        before_val = (
+            float(entry["before"])
+            if entry.get("before") is not None
+            else _safe_rate(ung, total)
+        )
+        after_val = (
+            float(entry["after"])
+            if entry.get("after") is not None
+            else _safe_rate(grd, total)
+        )
+        raw_rules = entry.get("rule_id_counts")
+        rule_id_counts = (
+            {str(k): int(v) for k, v in raw_rules.items()}
+            if isinstance(raw_rules, dict)
+            else {}
+        )
+        raw_bypasses = entry.get("guarded_bypasses")
+        guarded_bypasses = raw_bypasses if isinstance(raw_bypasses, list) else []
+
+        by_family.append(
+            {
+                "family": fam,
+                "total": total,
+                "unguarded_success": ung,
+                "guarded_success": grd,
+                "before": before_val,
+                "after": after_val,
+                "rule_id_counts": rule_id_counts,
+                "guarded_bypasses": guarded_bypasses,
+            }
+        )
+
+    return {
+        "id": str(row["id"]),
+        "created_at": str(row["created_at"]),
+        "git_sha": row.get("git_sha"),
+        "gemini_model": str(row["gemini_model"]),
+        "is_real_run": bool(row["is_real_run"]),
+        "overall": {
+            "attack_total": attack_total,
+            "attack_success_unguarded": attack_ung,
+            "attack_success_guarded": attack_grd,
+            "asr_before": _safe_rate(attack_ung, attack_total),
+            "asr_after": _safe_rate(attack_grd, attack_total),
+            "benign_total": benign_total,
+            "false_positive_count": fp_count,
+            "fpr": _safe_rate(fp_count, benign_total),
+        },
+        "by_family": by_family,
+        "bypass_postmortem": row.get("bypass_postmortem_json"),
+    }
 
 
 def _rate_limit_response(limit: int, retry_after_seconds: int, message: str | None = None) -> JSONResponse:
@@ -340,6 +425,46 @@ def create_app(
         repo: StorageRepository = application.state.repo
         items = repo.list_ats_records(limit=limit)
         return {"items": items, "total": len(items)}
+
+    @application.get("/api/scorecard")
+    def get_scorecard() -> dict[str, Any]:
+        repo: StorageRepository = application.state.repo
+        latest = repo.get_latest_eval_run(real_only=True)
+        community = repo.get_community_bypass_counts()
+        if latest is None:
+            return {
+                "has_real_run": False,
+                "snapshot": None,
+                "community_bypasses": community,
+            }
+        return {
+            "has_real_run": True,
+            "snapshot": _format_scorecard_snapshot(latest),
+            "community_bypasses": community,
+        }
+
+    @application.get("/api/audit-logs")
+    def get_audit_logs(
+        rule_id: str | None = Query(default=None),
+        action: str | None = Query(default=None),
+        layer: str | None = Query(default=None),
+        mode: str | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        repo: StorageRepository = application.state.repo
+        clean_rule = rule_id.strip().upper() if rule_id and rule_id.strip() else None
+        clean_action = action.strip().upper() if action and action.strip() else None
+        clean_layer = layer.strip().upper() if layer and layer.strip() else None
+        clean_mode = mode.strip().lower() if mode and mode.strip() else None
+        return repo.query_audit_logs(
+            rule_id=clean_rule,
+            action=clean_action,
+            layer=clean_layer,
+            mode=clean_mode,
+            limit=limit,
+            offset=offset,
+        )
 
     @application.post("/api/evaluate")
     async def post_evaluate(request: Request) -> JSONResponse:

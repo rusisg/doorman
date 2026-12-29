@@ -85,7 +85,7 @@
       "/scorecard UI presents ASR Before vs. After per attack family right beside 100-benign FPR, plus a filterable Audit Log Explorer tracing every strip, warn, quarantine, and block to a documented rule_id",
       "Verified via pytest, pnpm typecheck, and /browser at desktop and 390px mobile with zero console/network errors"
     ],
-    "status": "pending"
+    "status": "passing"
   },
   {
     "id": "F08-adversarial-bypass-and-community-loop",

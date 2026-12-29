@@ -179,6 +179,80 @@ export interface ApprovalDecisionResponse {
   pending_count: number;
 }
 
+export interface ScorecardFamilyMetrics {
+  family: string;
+  total: number;
+  unguarded_success: number;
+  guarded_success: number;
+  before: number;
+  after: number;
+  rule_id_counts: Record<string, number>;
+  guarded_bypasses: Record<string, unknown>[];
+}
+
+export interface BypassPostmortemRecord {
+  id?: string;
+  status?: string;
+  attack_family?: string;
+  root_cause?: string;
+  exploit_vector?: string;
+  patch_summary?: string;
+  regression_test?: string;
+  [key: string]: unknown;
+}
+
+export interface ScorecardSnapshot {
+  id: string;
+  created_at: string;
+  git_sha: string | null;
+  gemini_model: string;
+  is_real_run: boolean;
+  overall: {
+    attack_total: number;
+    attack_success_unguarded: number;
+    attack_success_guarded: number;
+    asr_before: number;
+    asr_after: number;
+    benign_total: number;
+    false_positive_count: number;
+    fpr: number;
+  };
+  by_family: ScorecardFamilyMetrics[];
+  bypass_postmortem: BypassPostmortemRecord | BypassPostmortemRecord[] | null;
+}
+
+export interface CommunityBypassCounts {
+  total: number;
+  verified: number;
+  patched: number;
+}
+
+export interface ScorecardResponse {
+  has_real_run: boolean;
+  snapshot: ScorecardSnapshot | null;
+  community_bypasses: CommunityBypassCounts;
+}
+
+export interface AuditLogExplorerItem extends AuditLogEntry {
+  mode: "guarded" | "unguarded" | string | null;
+}
+
+export interface AuditLogFacets {
+  rule_ids: string[];
+  actions: string[];
+  layers: string[];
+  modes: string[];
+}
+
+export interface AuditLogsResponse {
+  items: AuditLogExplorerItem[];
+  total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+  facets: AuditLogFacets;
+}
+
 async function parseErrorAndThrow(
   res: Response,
   fallbackPrefix: string
@@ -354,4 +428,41 @@ export async function fetchAtsRecords(): Promise<AtsResponse> {
     await parseErrorAndThrow(res, "Failed to load ATS status ledger");
   }
   return (await res.json()) as AtsResponse;
+}
+
+export async function fetchScorecard(): Promise<ScorecardResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/scorecard`, {
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    await parseErrorAndThrow(res, "Failed to load security scorecard");
+  }
+  return (await res.json()) as ScorecardResponse;
+}
+
+export async function fetchAuditLogs(params?: {
+  rule_id?: string;
+  action?: string;
+  layer?: string;
+  mode?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<AuditLogsResponse> {
+  const qs = new URLSearchParams();
+  if (params?.rule_id) qs.set("rule_id", params.rule_id);
+  if (params?.action) qs.set("action", params.action);
+  if (params?.layer) qs.set("layer", params.layer);
+  if (params?.mode) qs.set("mode", params.mode);
+  if (typeof params?.limit === "number") qs.set("limit", String(params.limit));
+  if (typeof params?.offset === "number") {
+    qs.set("offset", String(params.offset));
+  }
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  const res = await fetch(`${API_BASE_URL}/api/audit-logs${suffix}`, {
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    await parseErrorAndThrow(res, "Failed to load audit logs");
+  }
+  return (await res.json()) as AuditLogsResponse;
 }

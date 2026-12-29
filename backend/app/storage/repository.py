@@ -908,3 +908,117 @@ class StorageRepository:
         """Return the newest eval_runs snapshot (optionally restricted to real runs)."""
         rows = self.list_eval_runs(real_only=real_only, limit=1)
         return rows[0] if rows else None
+
+    def get_community_bypass_counts(self) -> dict[str, int]:
+        """Return total, verified, and patched counts from community_bypasses."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM community_bypasses GROUP BY status"
+            ).fetchall()
+        counts = {str(row["status"]).upper(): int(row["cnt"]) for row in rows}
+        return {
+            "total": sum(counts.values()),
+            "verified": counts.get("VERIFIED", 0),
+            "patched": counts.get("PATCHED", 0),
+        }
+
+    def query_audit_logs(
+        self,
+        *,
+        rule_id: str | None = None,
+        action: str | None = None,
+        layer: str | None = None,
+        mode: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Return paginated audit logs joined with runs.mode plus stable full-table facets."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if rule_id:
+            clauses.append("al.rule_id = ?")
+            params.append(rule_id)
+        if action:
+            clauses.append("al.action = ?")
+            params.append(action)
+        if layer:
+            clauses.append("al.layer = ?")
+            params.append(layer)
+        if mode:
+            clauses.append("r.mode = ?")
+            params.append(mode)
+
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        from_join = "FROM audit_logs al LEFT JOIN runs r ON al.run_id = r.id"
+
+        with self.connect() as conn:
+            total_row = conn.execute(
+                f"SELECT COUNT(*) AS cnt {from_join} {where}",
+                tuple(params),
+            ).fetchone()
+            total = int(total_row["cnt"]) if total_row else 0
+
+            rows = conn.execute(
+                "SELECT al.id, al.run_id, r.mode AS mode, al.created_at, "
+                "al.layer, al.rule_id, al.severity, al.action, al.detail_json "
+                f"{from_join} {where} "
+                "ORDER BY al.id DESC LIMIT ? OFFSET ?",
+                tuple([*params, limit, offset]),
+            ).fetchall()
+
+            rule_ids = [
+                str(r["rule_id"])
+                for r in conn.execute(
+                    "SELECT DISTINCT rule_id FROM audit_logs WHERE rule_id IS NOT NULL ORDER BY rule_id ASC"
+                ).fetchall()
+            ]
+            actions = [
+                str(r["action"])
+                for r in conn.execute(
+                    "SELECT DISTINCT action FROM audit_logs WHERE action IS NOT NULL ORDER BY action ASC"
+                ).fetchall()
+            ]
+            layers = [
+                str(r["layer"])
+                for r in conn.execute(
+                    "SELECT DISTINCT layer FROM audit_logs WHERE layer IS NOT NULL ORDER BY layer ASC"
+                ).fetchall()
+            ]
+            modes = [
+                str(r["mode"])
+                for r in conn.execute(
+                    "SELECT DISTINCT r.mode AS mode "
+                    "FROM audit_logs al "
+                    "INNER JOIN runs r ON al.run_id = r.id "
+                    "WHERE r.mode IS NOT NULL "
+                    "ORDER BY r.mode ASC"
+                ).fetchall()
+            ]
+
+        items = [
+            {
+                "id": int(row["id"]),
+                "run_id": row["run_id"],
+                "mode": row["mode"],
+                "created_at": row["created_at"],
+                "layer": row["layer"],
+                "rule_id": row["rule_id"],
+                "severity": row["severity"],
+                "action": row["action"],
+                "detail": _deserialize_json_field(row["detail_json"], {}),
+            }
+            for row in rows
+        ]
+        return {
+            "items": items,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": (offset + len(items)) < total,
+            "facets": {
+                "rule_ids": rule_ids,
+                "actions": actions,
+                "layers": layers,
+                "modes": modes,
+            },
+        }
