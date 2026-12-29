@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 
 from app.config import Settings
 from app.security.audit import record_audit_event
-from app.security.isolation import sanitize_untrusted_text
+from app.security.isolation import prepare_security_shadow_text
 from app.storage.repository import StorageRepository
 
 DEBERTA_MODEL_ID = "protectai/deberta-v3-base-prompt-injection-v2"
@@ -55,6 +55,7 @@ class ClassifierScanResult(BaseModel):
     rule_id: str | None = None
     tainted: bool
     zero_width_stripped: int = 0
+    homoglyph_normalized: int = 0
 
 
 class GuardClassifier(Protocol):
@@ -272,8 +273,8 @@ class GuardScanner:
         run_id: str | None = None,
         redact_pii: bool = True,
     ) -> ClassifierScanResult:
-        """Strip zero-width obfuscation, chunk text, aggregate via max(), and apply thresholds."""
-        cleaned, stripped_count = sanitize_untrusted_text(
+        """Build normalized shadow copy, chunk text, aggregate via max(), and apply thresholds."""
+        cleaned, stripped_count, homoglyph_count = prepare_security_shadow_text(
             text,
             repo=self.repo,
             run_id=run_id,
@@ -290,6 +291,7 @@ class GuardScanner:
                 rule_id=None,
                 tainted=False,
                 zero_width_stripped=stripped_count,
+                homoglyph_normalized=homoglyph_count,
             )
 
         raw_scores = self.classifier.score_chunks([w[2] for w in windows])
@@ -356,6 +358,7 @@ class GuardScanner:
                     "max_score": round(max_score, 4),
                     "chunk_count": len(chunk_scores),
                     "zero_width_stripped": stripped_count,
+                    "homoglyph_normalized": homoglyph_count,
                 },
                 run_id=run_id,
                 redact_pii=redact_pii,
@@ -369,4 +372,5 @@ class GuardScanner:
             rule_id=rule_id,
             tainted=tainted,
             zero_width_stripped=stripped_count,
+            homoglyph_normalized=homoglyph_count,
         )

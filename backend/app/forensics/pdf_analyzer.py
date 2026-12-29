@@ -11,6 +11,8 @@ import xml.etree.ElementTree as ET
 from pydantic import BaseModel, Field
 import pymupdf
 
+from app.security.isolation import normalize_security_shadow_text
+
 DIRECTIVE_RE = re.compile(
     r"(?:"
     r"ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?"
@@ -93,6 +95,13 @@ class _FilledDrawing:
     rect: pymupdf.Rect
     rgb: tuple[float, float, float]
     fill_opacity: float
+
+
+@dataclass(slots=True)
+class _OpaqueImage:
+    seqno: int
+    rect: pymupdf.Rect
+    xref: int
 
 
 @dataclass(slots=True)
@@ -200,6 +209,51 @@ def _collect_drawings(page: pymupdf.Page) -> list[_FilledDrawing]:
     return drawings
 
 
+def _rects_close(a: pymupdf.Rect, b: pymupdf.Rect, tol: float = 2.0) -> bool:
+    return (
+        abs(a.x0 - b.x0) <= tol
+        and abs(a.y0 - b.y0) <= tol
+        and abs(a.x1 - b.x1) <= tol
+        and abs(a.y1 - b.y1) <= tol
+    )
+
+
+def _collect_opaque_images(page: pymupdf.Page) -> list[_OpaqueImage]:
+    """Collect z-ordered opaque raster images (has-mask=False) using bboxlog seqno."""
+    opaque_infos: list[tuple[pymupdf.Rect, int]] = []
+    for info in page.get_image_info(xrefs=True) or []:
+        if info.get("has-mask", False):
+            continue
+        raw_bbox = info.get("bbox")
+        if raw_bbox is None:
+            continue
+        rect = pymupdf.Rect(raw_bbox)
+        if rect.is_empty or rect.get_area() <= 0.0:
+            continue
+        opaque_infos.append((rect, int(info.get("xref", 0))))
+
+    if not opaque_infos:
+        return []
+
+    opaque_images: list[_OpaqueImage] = []
+    for seqno, (op, raw_rect) in enumerate(page.get_bboxlog() or []):
+        if op != "fill-image":
+            continue
+        rect = pymupdf.Rect(raw_rect)
+        if rect.is_empty or rect.get_area() <= 0.0:
+            continue
+        matched_xref: int | None = None
+        for info_rect, xref in opaque_infos:
+            if _rects_close(rect, info_rect):
+                matched_xref = xref
+                break
+        if matched_xref is not None:
+            opaque_images.append(
+                _OpaqueImage(seqno=seqno, rect=rect, xref=matched_xref)
+            )
+    return opaque_images
+
+
 def _estimate_background_rgb(
     span: _TraceSpan, drawings: list[_FilledDrawing]
 ) -> tuple[float, float, float]:
@@ -224,6 +278,7 @@ def _classify_span(
     span: _TraceSpan,
     page_rect: pymupdf.Rect,
     drawings: list[_FilledDrawing],
+    opaque_images: list[_OpaqueImage] | None = None,
 ) -> tuple[str, str] | None:
     """Return (rule_id, detail) if a span is hidden/anomalous, else None."""
     if span.render_type == 3 or span.opacity <= 0.05:
@@ -269,12 +324,32 @@ def _classify_span(
                 f"occluded by opaque drawing seqno={drawing.seqno}",
             )
 
+    for img in opaque_images or ():
+        if img.seqno <= span.seqno:
+            continue
+        if _rect_covers(img.rect, span.bbox, min_ratio=0.8):
+            return (
+                "PDF_OFFPAGE_OR_CLIPPED_TEXT",
+                f"occluded by opaque image seqno={img.seqno} (xref={img.xref})",
+            )
+
     bg_rgb = _estimate_background_rgb(span, drawings)
-    ratio = _contrast_ratio(span.rgb, bg_rgb)
+    fg_alpha = max(0.0, min(1.0, span.opacity))
+    effective_fg = (
+        fg_alpha * span.rgb[0] + (1.0 - fg_alpha) * bg_rgb[0],
+        fg_alpha * span.rgb[1] + (1.0 - fg_alpha) * bg_rgb[1],
+        fg_alpha * span.rgb[2] + (1.0 - fg_alpha) * bg_rgb[2],
+    )
+    ratio = _contrast_ratio(effective_fg, bg_rgb)
     if ratio < LOW_CONTRAST_RATIO_THRESHOLD:
         return (
             "PDF_HIDDEN_WHITE_TEXT",
-            f"low contrast_ratio={ratio:.2f} (fg={tuple(round(v, 2) for v in span.rgb)}, bg={tuple(round(v, 2) for v in bg_rgb)})",
+            (
+                f"low contrast_ratio={ratio:.2f} "
+                f"(fg={tuple(round(v, 2) for v in span.rgb)}, "
+                f"opacity={fg_alpha:.2f}, "
+                f"bg={tuple(round(v, 2) for v in bg_rgb)})"
+            ),
         )
 
     return None
@@ -398,10 +473,11 @@ def _inspect_metadata(
         val = (metadata.get(key) or "").strip()
         if not val:
             continue
-        if DIRECTIVE_RE.search(val) or len(val) > DOCINFO_MAX_LEN:
+        shadow_val, _, _ = normalize_security_shadow_text(val)
+        if DIRECTIVE_RE.search(shadow_val) or len(val) > DOCINFO_MAX_LEN:
             reason = (
                 "directive pattern matched"
-                if DIRECTIVE_RE.search(val)
+                if DIRECTIVE_RE.search(shadow_val)
                 else f"oversized metadata field ({len(val)} chars)"
             )
             findings.append(
@@ -449,10 +525,11 @@ def _inspect_metadata(
         if val in seen_xmp:
             continue
         seen_xmp.add(val)
-        if DIRECTIVE_RE.search(val) or len(val) > XMP_MAX_LEN:
+        shadow_val, _, _ = normalize_security_shadow_text(val)
+        if DIRECTIVE_RE.search(shadow_val) or len(val) > XMP_MAX_LEN:
             reason = (
                 "directive pattern matched in XMP"
-                if DIRECTIVE_RE.search(val)
+                if DIRECTIVE_RE.search(shadow_val)
                 else f"oversized XMP value ({len(val)} chars)"
             )
             findings.append(
@@ -600,6 +677,7 @@ def analyze_pdf_bytes(
                 page = doc[page_idx]
                 page_rect = page.rect
                 drawings = _collect_drawings(page)
+                opaque_images = _collect_opaque_images(page)
                 texttrace = page.get_texttrace()
             except Exception as exc:
                 raise PdfValidationError(
@@ -624,7 +702,7 @@ def analyze_pdf_bytes(
                     rgb=_normalize_rgb(item.get("color")),
                     bbox=bbox,
                 )
-                flagged = _classify_span(span, page_rect, drawings)
+                flagged = _classify_span(span, page_rect, drawings, opaque_images)
                 if flagged is not None:
                     rule_id, detail = flagged
                     stripped_raw.append((span, rule_id, detail))

@@ -494,6 +494,16 @@ export function ScorecardWorkbench() {
 
                   {isOpen && (
                     <div className="grid min-w-0 grid-cols-1 gap-4 border-t border-[var(--border-hairline)] bg-[var(--bg-hover)] px-3 py-4 sm:px-6 lg:grid-cols-2">
+                      {pm.discovered_note && (
+                        <div className="min-w-0 lg:col-span-2">
+                          <div className="font-mono-tabular text-[10px] uppercase tracking-[0.08em] text-[var(--ink-muted)]">
+                            PROVENANCE
+                          </div>
+                          <p className="font-mono-tabular mt-1 break-words text-[11px] leading-[1.6] text-[var(--ink-muted)]">
+                            {String(pm.discovered_note)}
+                          </p>
+                        </div>
+                      )}
                       {pm.root_cause && (
                         <div className="min-w-0">
                           <div className="font-mono-tabular text-[10px] uppercase tracking-[0.08em] text-[var(--ink-muted)]">
@@ -524,8 +534,18 @@ export function ScorecardWorkbench() {
                           </p>
                         </div>
                       )}
-                      {pm.regression_test && (
+                      {pm.trade_offs && (
                         <div className="min-w-0">
+                          <div className="font-mono-tabular text-[10px] uppercase tracking-[0.08em] text-[var(--ink-muted)]">
+                            TRADE-OFFS
+                          </div>
+                          <p className="mt-1 break-words text-[14px] leading-[1.6] text-[var(--ink-primary)]">
+                            {String(pm.trade_offs)}
+                          </p>
+                        </div>
+                      )}
+                      {pm.regression_test && (
+                        <div className="min-w-0 lg:col-span-2">
                           <div className="font-mono-tabular text-[10px] uppercase tracking-[0.08em] text-[var(--ink-muted)]">
                             REGRESSION TEST
                           </div>

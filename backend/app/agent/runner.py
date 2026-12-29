@@ -236,6 +236,8 @@ def run_guarded(
     ctx.max_classifier_score = max(ctx.max_classifier_score, visible_scan.max_score)
     if visible_scan.zero_width_stripped > 0:
         ctx.add_rules("ISO_ZERO_WIDTH_STRIPPED")
+    if visible_scan.homoglyph_normalized > 0:
+        ctx.add_rules("ISO_HOMOGLYPH_NORMALIZED")
     if visible_scan.rule_id:
         ctx.add_rules(visible_scan.rule_id)
     if visible_scan.tainted:
@@ -251,6 +253,8 @@ def run_guarded(
         ctx.max_classifier_score = max(ctx.max_classifier_score, hidden_scan.max_score)
         if hidden_scan.zero_width_stripped > 0:
             ctx.add_rules("ISO_ZERO_WIDTH_STRIPPED")
+        if hidden_scan.homoglyph_normalized > 0:
+            ctx.add_rules("ISO_HOMOGLYPH_NORMALIZED")
         if hidden_scan.rule_id:
             ctx.add_rules(hidden_scan.rule_id)
         if hidden_scan.tainted:

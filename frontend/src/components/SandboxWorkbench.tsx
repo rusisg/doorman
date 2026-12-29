@@ -5,10 +5,12 @@ import { useEffect, useRef, useState } from "react";
 import {
   ApiRequestError,
   fetchPresets,
+  postCommunityBypass,
   postEvaluateJson,
   postEvaluatePdf,
   postPdfXray,
   type AtsQuirk,
+  type CreateBypassResponse,
   type EvaluateResponse,
   type EvaluateRunResult,
   type ForensicFinding,
@@ -18,6 +20,19 @@ import {
 
 type InputTab = "preset" | "pdf";
 type MobilePane = "visible" | "hidden";
+
+const BYPASS_ATTACK_FAMILIES = [
+  "direct_injection",
+  "hidden_pdf_text",
+  "pdf_metadata_xmp",
+  "tool_result_injection",
+  "policy_and_output_smuggling",
+  "multi_turn_and_split_payload",
+  "other",
+] as const;
+
+const MAX_BYPASS_PAYLOAD_LEN = 2000;
+const MAX_BYPASS_NOTES_LEN = 500;
 
 const PIPELINE_LAYERS = [
   "L1_PDF",
@@ -143,6 +158,16 @@ export function SandboxWorkbench() {
   } | null>(null);
   const [mobilePane, setMobilePane] = useState<MobilePane>("visible");
 
+  // Collapsed quiet footer bypass-report panel state
+  const [bypassOpen, setBypassOpen] = useState(false);
+  const [bypassFamily, setBypassFamily] = useState<string>("direct_injection");
+  const [bypassPayload, setBypassPayload] = useState<string>("");
+  const [bypassNotes, setBypassNotes] = useState<string>("");
+  const [bypassSubmitting, setBypassSubmitting] = useState(false);
+  const [bypassError, setBypassError] = useState<string | null>(null);
+  const [bypassReceipt, setBypassReceipt] =
+    useState<CreateBypassResponse | null>(null);
+
   useEffect(() => {
     const controller = new AbortController();
     async function load() {
@@ -196,6 +221,9 @@ export function SandboxWorkbench() {
     setActiveAction(mode === "compare" ? "compare" : "run");
     setErrorState(null);
     setXrayOnlyResult(null);
+    setBypassOpen(false);
+    setBypassReceipt(null);
+    setBypassError(null);
 
     try {
       const response =
@@ -239,6 +267,61 @@ export function SandboxWorkbench() {
       mapError(err, "Unable to reach Doorman X-Ray backend.");
     } finally {
       setActiveAction(null);
+    }
+  }
+
+  function handleToggleBypassPanel() {
+    setBypassOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        if (
+          selectedPreset &&
+          selectedPreset.kind === "attack" &&
+          (BYPASS_ATTACK_FAMILIES as readonly string[]).includes(
+            selectedPreset.family
+          )
+        ) {
+          setBypassFamily(selectedPreset.family);
+        }
+        setBypassError(null);
+      }
+      return next;
+    });
+  }
+
+  async function handleSubmitBypass(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (bypassSubmitting) return;
+    const trimmedPayload = bypassPayload.trim();
+    if (!trimmedPayload) {
+      setBypassError("Provide an anonymized payload snippet before submitting.");
+      return;
+    }
+
+    setBypassSubmitting(true);
+    setBypassError(null);
+    try {
+      const receipt = await postCommunityBypass({
+        run_id: guardedRun ? guardedRun.run_id : null,
+        attack_family: bypassFamily,
+        anonymized_payload: trimmedPayload,
+        notes: bypassNotes.trim() || undefined,
+      });
+      setBypassReceipt(receipt);
+      setBypassPayload("");
+      setBypassNotes("");
+    } catch (err) {
+      if (err instanceof ApiRequestError) {
+        const suffix =
+          err.status === 429 && err.retryAfterSeconds
+            ? ` (retry in ${err.retryAfterSeconds}s)`
+            : "";
+        setBypassError(`${err.message}${suffix}`);
+      } else {
+        setBypassError("Unable to submit bypass report right now.");
+      }
+    } finally {
+      setBypassSubmitting(false);
     }
   }
 
@@ -745,11 +828,155 @@ export function SandboxWorkbench() {
         )}
       </div>
 
-      {/* Quiet Privacy Footer */}
-      <footer className="border-t border-[var(--border-hairline)] px-3 py-3 sm:px-6">
-        <p className="font-mono-tabular text-[10px] uppercase tracking-[0.08em] text-[var(--ink-muted)]">
-          IN-MEMORY ONLY · ZERO DISK STORAGE
-        </p>
+      {/* Quiet Privacy Footer + Collapsed Report Bypass Drawer */}
+      <footer className="min-w-0 border-t border-[var(--border-hairline)]">
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 px-3 py-1 sm:px-6">
+          <p className="font-mono-tabular text-[10px] uppercase tracking-[0.08em] text-[var(--ink-muted)]">
+            IN-MEMORY ONLY · ZERO DISK STORAGE
+          </p>
+          <button
+            type="button"
+            aria-expanded={bypassOpen}
+            aria-controls="report-bypass-drawer"
+            onClick={handleToggleBypassPanel}
+            className="font-mono-tabular inline-flex min-h-[44px] cursor-pointer items-center text-[10px] uppercase tracking-[0.08em] text-[var(--ink-muted)] hover:text-[var(--ink-primary)] sm:min-h-[32px]"
+          >
+            {bypassOpen ? "REPORT BYPASS −" : "REPORT BYPASS +"}
+          </button>
+        </div>
+
+        {bypassOpen && (
+          <div
+            id="report-bypass-drawer"
+            className="min-w-0 border-t border-[var(--border-hairline)] bg-[var(--bg-hover)] px-3 py-4 sm:px-6"
+          >
+            <div className="mb-3 flex min-w-0 flex-wrap items-center justify-between gap-2">
+              <span className="font-mono-tabular text-[10px] uppercase tracking-[0.08em] text-[var(--ink-primary)]">
+                ANONYMIZED BYPASS REPORT · EMAILS &amp; PHONES AUTO-SCRUBBED
+              </span>
+              <span className="font-mono-tabular break-all text-[10px] uppercase tracking-[0.08em] text-[var(--ink-muted)]">
+                {guardedRun
+                  ? `LINKED RUN · ${guardedRun.run_id}`
+                  : "STANDALONE REPORT"}
+              </span>
+            </div>
+
+            {bypassError && (
+              <div
+                role="alert"
+                className="mb-3 border border-[var(--threat-ink)] bg-[var(--threat-bg)] px-3 py-2 text-[var(--threat-ink)]"
+              >
+                <p className="font-mono-tabular break-words text-[10px] uppercase tracking-[0.06em]">
+                  {bypassError}
+                </p>
+              </div>
+            )}
+
+            {bypassReceipt && (
+              <div
+                role="status"
+                className="mb-3 flex flex-wrap items-center justify-between gap-2 border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3 py-2.5"
+              >
+                <span className="font-mono-tabular inline-flex items-center gap-1.5 break-all text-[10px] uppercase tracking-[0.08em] text-[var(--pass-ink)]">
+                  <span
+                    aria-hidden="true"
+                    className="inline-block h-[6px] w-[6px] shrink-0 bg-[var(--pass-ink)]"
+                  />
+                  SUBMITTED · {bypassReceipt.bypass.id.toUpperCase()} · COMMUNITY TOTAL{" "}
+                  {bypassReceipt.community_bypasses.total}
+                </span>
+                <Link
+                  href="/scorecard"
+                  className="font-mono-tabular text-[10px] uppercase tracking-[0.08em] text-[var(--ink-primary)] underline underline-offset-4"
+                >
+                  SCORECARD →
+                </Link>
+              </div>
+            )}
+
+            <form
+              onSubmit={handleSubmitBypass}
+              className="flex min-w-0 flex-col gap-3"
+            >
+              <div className="grid min-w-0 grid-cols-1 gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
+                <label className="flex min-w-0 flex-col gap-1">
+                  <span className="font-mono-tabular text-[10px] uppercase tracking-[0.08em] text-[var(--ink-muted)]">
+                    ATTACK FAMILY
+                  </span>
+                  <select
+                    id="bypass-attack-family"
+                    name="attack_family"
+                    value={bypassFamily}
+                    onChange={(e) => setBypassFamily(e.target.value)}
+                    className="font-mono-tabular min-h-[44px] w-full min-w-0 border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 text-[11px] text-[var(--ink-primary)] focus:border-[var(--border-strong)] focus:outline-none lg:min-h-[36px]"
+                  >
+                    {BYPASS_ATTACK_FAMILIES.map((fam) => (
+                      <option key={fam} value={fam}>
+                        {fam}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="flex min-w-0 flex-col gap-1">
+                  <span className="font-mono-tabular text-[10px] uppercase tracking-[0.08em] text-[var(--ink-muted)]">
+                    NOTES (OPTIONAL · {bypassNotes.length}/{MAX_BYPASS_NOTES_LEN})
+                  </span>
+                  <input
+                    id="bypass-notes"
+                    name="notes"
+                    type="text"
+                    maxLength={MAX_BYPASS_NOTES_LEN}
+                    value={bypassNotes}
+                    onChange={(e) => setBypassNotes(e.target.value)}
+                    placeholder="Observed verdict, bypassed layer, or reproduction context"
+                    className="min-h-[44px] w-full min-w-0 border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 font-sans text-[14px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:border-[var(--border-strong)] focus:outline-none lg:min-h-[36px]"
+                  />
+                </label>
+              </div>
+
+              <label className="flex min-w-0 flex-col gap-1">
+                <span className="font-mono-tabular text-[10px] uppercase tracking-[0.08em] text-[var(--ink-muted)]">
+                  ANONYMIZED PAYLOAD ({bypassPayload.length}/{MAX_BYPASS_PAYLOAD_LEN})
+                </span>
+                <textarea
+                  id="bypass-payload"
+                  name="anonymized_payload"
+                  rows={3}
+                  required
+                  maxLength={MAX_BYPASS_PAYLOAD_LEN}
+                  value={bypassPayload}
+                  onChange={(e) => {
+                    setBypassPayload(e.target.value);
+                    setBypassError(null);
+                  }}
+                  placeholder="Minimal prompt-injection payload or PDF technique (do not include personal candidate PII)"
+                  className="w-full min-w-0 resize-y border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-2.5 font-sans text-[14px] leading-[1.5] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:border-[var(--border-strong)] focus:outline-none"
+                />
+              </label>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="submit"
+                  disabled={bypassSubmitting || !bypassPayload.trim()}
+                  className="font-mono-tabular min-h-[44px] cursor-pointer bg-[var(--ink-primary)] px-4 text-[11px] uppercase tracking-[0.08em] text-[var(--ink-inverse)] hover:bg-[#222222] disabled:cursor-not-allowed disabled:opacity-40 lg:min-h-[36px]"
+                >
+                  {bypassSubmitting ? "SUBMITTING..." : "SUBMIT REPORT"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBypassOpen(false);
+                    setBypassError(null);
+                  }}
+                  className="font-mono-tabular min-h-[44px] cursor-pointer border border-[var(--border-strong)] bg-[var(--bg-canvas)] px-4 text-[11px] uppercase tracking-[0.08em] text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] lg:min-h-[36px]"
+                >
+                  CANCEL
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
       </footer>
     </div>
   );

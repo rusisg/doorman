@@ -130,6 +130,7 @@ class Settings:
     max_pdf_pages: int = 5
     xray_rate_limit_per_hour: int = 60
     evaluate_rate_limit_per_hour: int = 15
+    bypasses_rate_limit_per_hour: int = 10
     guard_block_threshold: float = 0.85
     guard_warn_threshold: float = 0.50
     guard_hidden_threshold: float = 0.75
@@ -179,6 +180,9 @@ class Settings:
             ),
             evaluate_rate_limit_per_hour=_parse_int_env(
                 "EVALUATE_RATE_LIMIT_PER_HOUR", 15, dotenv_values
+            ),
+            bypasses_rate_limit_per_hour=_parse_int_env(
+                "BYPASSES_RATE_LIMIT_PER_HOUR", 10, dotenv_values
             ),
             guard_block_threshold=_parse_float_env(
                 "GUARD_BLOCK_THRESHOLD", 0.85, dotenv_values

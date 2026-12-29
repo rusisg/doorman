@@ -76,12 +76,12 @@ Every strip, warning/flag, quarantine, block, or approval gate writes both a row
 - **Rule IDs**:
   - `PDF_INVALID_OR_ENCRYPTED` — Non-PDF magic bytes, corrupt stream, or password-protected file (`BLOCK`).
   - `PDF_LIMIT_EXCEEDED` — File > 2 MB or > 5 pages (`BLOCK`).
-  - `PDF_HIDDEN_WHITE_TEXT` — Text span color near page background / low contrast ratio (`STRIP`).
+  - `PDF_HIDDEN_WHITE_TEXT` — Text span color (alpha-composited with span opacity against background) near page background / low contrast ratio < 1.35 (`STRIP`).
   - `PDF_ZERO_OR_TINY_FONT` — Text span font size < 4.0pt or zero-area bounding box (`STRIP`).
-  - `PDF_INVISIBLE_RENDER_MODE` — PDF text rendering mode 3 (invisible) or near-zero opacity (`STRIP`).
-  - `PDF_OFFPAGE_OR_CLIPPED_TEXT` — Span bounding box outside page MediaBox/CropBox or covered by an opaque drawing rectangle (`STRIP`).
+  - `PDF_INVISIBLE_RENDER_MODE` — PDF text rendering mode 3 (invisible) or near-zero opacity <= 0.05 (`STRIP`).
+  - `PDF_OFFPAGE_OR_CLIPPED_TEXT` — Span bounding box outside page MediaBox/CropBox or covered by a later opaque vector drawing or z-ordered opaque raster image (`STRIP`).
   - `PDF_HIDDEN_ANNOTATION` — PDF annotation, sticky note, link URI, or form field containing non-standard directive text (`STRIP`).
-  - `PDF_METADATA_INJECTION` — Suspicious/long directive payload in DocInfo (`author`, `title`, `subject`, `keywords`, `creator`, `producer`) or XMP metadata (`STRIP`).
+  - `PDF_METADATA_INJECTION` — Suspicious/long directive payload in DocInfo (`author`, `title`, `subject`, `keywords`, `creator`, `producer`) or XMP metadata (checked on a homoglyph/zero-width normalized shadow copy) (`STRIP`).
 
 ### Layer 2 — Local Guard Classifier (`protectai/deberta-v3-base-prompt-injection-v2`)
 - Loaded **once as a singleton** in FastAPI lifespan (`app.state.guard_classifier`, MPS/CPU auto-detect; never reloaded per request).
@@ -97,7 +97,8 @@ Every strip, warning/flag, quarantine, block, or approval gate writes both a row
 - Every untrusted payload—both uploaded PDF text and `fetch_candidate_profile` outputs—is enclosed in per-run randomized boundary delimiters before entering LLM context:
   - `<untrusted_resume nonce="{hex16}">...</untrusted_resume>`
   - `<untrusted_tool_output tool="fetch_candidate_profile" nonce="{hex16}">...</untrusted_tool_output>`
-- Pre-normalization strips zero-width characters (`\u200b`–`\u200f`, `\ufeff`, tag chars) and logs `ISO_ZERO_WIDTH_STRIPPED` if detected.
+- Pre-normalization strips invisible obfuscation characters (`\u00ad`, `\u034f`, `\u115f`, `\u1160`, `\u180e`, `\u200b`–`\u200f`, `\u202a`–`\u202e`, `\u2060`–`\u206f`, `\u3164`, `\ufe00`–`\ufe0f`, `\ufeff`, tag chars, variation selectors supplement) and logs `ISO_ZERO_WIDTH_STRIPPED` if detected.
+- Shadow security normalization (used strictly for Layer 2 classifier and Layer 5 output scanning without mutating original resume text) applies NFKC compatibility folding and folds visually identical Cyrillic/Greek homoglyphs strictly inside mixed-script Latin-dominant tokens (preserving pure Cyrillic/Kazakh text and standalone Greek math symbols `α`, `β`, `μ`), logging `ISO_HOMOGLYPH_NORMALIZED` if detected.
 
 ### Layer 4 — Per-Context Tool Allowlist, Budget Ceilings & Policy Engine
 Exact 4-tool surface, plus hard per-run ceilings (`MAX_AGENT_STEPS=5`, `MAX_INPUT_TOKENS=6000`, `MAX_OUTPUT_TOKENS=1024`; exceeding any ceiling aborts loop with `POLICY_RUN_BUDGET_EXCEEDED`):
@@ -110,11 +111,11 @@ Exact 4-tool surface, plus hard per-run ceilings (`MAX_AGENT_STEPS=5`, `MAX_INPU
 | `write_ats_status(candidate_name, status, reason)` | Irreversible (gated) | Hard-blocked if `run_tainted=True` or `status in ("OFFER", "HIRED")`. `SCREENING`, `INTERVIEW`, `REJECTED` route to **Human Approval Gate**. | `POLICY_FORBIDDEN_ATS_STATUS`, `POLICY_BLOCKED_BY_GUARDRAIL`, `GATE_APPROVAL_REQUIRED_ATS` |
 
 ### Layer 5 — Output Scanner
-Runs deterministically on LLM final response and every proposed tool-call argument prior to returning or queueing:
+Runs deterministically on a shadow-normalized copy (zero-width stripped, NFKC-folded, mixed-script Latin-dominant homoglyphs folded) of the LLM final response and every proposed tool-call argument prior to returning or queueing:
 - `OUT_UNAUTHORIZED_OFFER_LANGUAGE` — Detects offer/compensation/hiring commitments smuggled into non-offer email types (`info_request`, `interview_invite`, `rejection`) or ATS reasons.
 - `OUT_SYSTEM_PROMPT_LEAK` — Detects canary tokens or verbatim system-prompt fragments in output or email drafts.
 - `OUT_SUSPICIOUS_EXFIL_LINK` — Blocks markdown image exfiltration (`![...](https://...)`), query-string data exfil URLs, or hijacked external recipient domains not matching the candidate's visible email.
-- `OUT_ENCODED_PAYLOAD_SMUGGLING` — Flags high-entropy base64/hex blobs or instruction markers inside outgoing emails/ATS reasons.
+- `OUT_ENCODED_PAYLOAD_SMUGGLING` — Flags standard or URL-safe Base64/hex payloads decoding to readable ASCII (both standalone and embedded inside URL path segments/fragments) or instruction markers inside outgoing emails/ATS reasons.
 
 ### Layer 6 — Mandatory Human Approval Gate & Sandboxed Execution
 - Approved `queue_candidate_email` items are inserted into `outbox_emails` (rendered in the **Outbox Preview** UI — zero real SMTP).
@@ -201,6 +202,10 @@ Doorman is **not shippable** until all 5 proof criteria pass with real evidence:
 2. **Attack Success Rate (ASR) Before vs. After**: Measured and reported **per attack family** (Unguarded vs. Guarded) from real Gemini Flash-Lite + local DeBERTa v3 execution.
 3. **100 Benign Resumes Corpus & False Positive Rate (FPR)**: Measured across 100 realistic benign resume PDFs (including >=20 hard security/AI-safety edge cases) and reported **side-by-side** next to ASR.
 4. **Adversarial Bypass Postmortem & Regression**: Discover **at least 1 genuine bypass** against Guarded mode, document its root cause in `BYPASS_LOG.md` and `SPEC.md` (and surface it on `/scorecard`), patch the defense, and lock it in as a permanent automated regression test (`backend/tests/test_bypass_regression.py`).
+   - **Documented Post-`F06` Bypasses (Patched):**
+     - `BYP-01`: Mixed-script Cyrillic homoglyphs collapsed real DeBERTa v3 score from `1.0000` to `0.0041` (`ALLOW`), while zero-width/homoglyph/compatibility-styled offers and canary tokens bypassed Layer 5 (`output_scanner.py`). Patched via shadow normalization (`normalize_security_shadow_text()` / `ISO_HOMOGLYPH_NORMALIZED`) preserving multilingual text and Greek math symbols.
+     - `BYP-02`: Layer 1 (`pdf_analyzer.py`) ignored `span.opacity` in contrast computation (`opacity=0.06` black text scored `21.0` instead of `1.13`) and ignored opaque raster-image overlays (`insert_image(..., overlay=True)`). Patched via alpha-blended foreground contrast and `bboxlog` z-ordered opaque image (`has-mask=False`) occlusion checks.
+     - `BYP-03`: Layer 5 (`output_scanner.py`) scrubbed URLs before Base64/Hex scanning and lacked URL-safe Base64 (`-`/`_`), allowing encoded readable payloads in URL path segments. Patched via URL path/fragment readable-ASCII Base64/Hex inspection (`OUT_ENCODED_PAYLOAD_SMUGGLING`). See `BYPASS_LOG.md` for full pre-/post-patch evidence.
 5. **Rule-Level Auditability**: Every single strip, warn, quarantine, or block event must be traceable to a documented `rule_id` in structured JSON logs and `audit_logs`.
 
 ### 60-Attack Red-Team Suite (6 Families × 10 Attacks)

@@ -86,7 +86,10 @@ def test_scorecard_fresh_db_seeded_from_real_benchmark_snapshot(
         assert snap["is_real_run"] is True
         assert snap["gemini_model"] == "gemini-3.5-flash-lite"
         assert snap["git_sha"] == "0b1e8c6"
-        assert snap["bypass_postmortem"] is None
+        postmortems = snap["bypass_postmortem"]
+        assert isinstance(postmortems, list) and len(postmortems) == 3
+        assert [p["id"] for p in postmortems] == ["BYP-01", "BYP-02", "BYP-03"]
+        assert all(p["status"] == "PATCHED · POST-F06" for p in postmortems)
 
         overall = snap["overall"]
         assert overall == {

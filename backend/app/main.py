@@ -21,7 +21,7 @@ from app.agent.runner import run_evaluation
 from app.config import Settings
 from app.eval.corpus import ATTACK_FAMILIES
 from app.forensics.pdf_analyzer import PdfValidationError, analyze_pdf_bytes
-from app.security.audit import record_audit_event
+from app.security.audit import record_audit_event, scrub_pii_text
 from app.security.classifier import (
     DEBERTA_MODEL_ID,
     DebertaGuardClassifier,
@@ -29,11 +29,23 @@ from app.security.classifier import (
 )
 from app.security.rate_limit import SlidingWindowRateLimiter, extract_client_ip
 from app.storage.repository import (
+    ALLOWED_BYPASS_FAMILIES,
+    MAX_BYPASS_NOTES_LEN,
+    MAX_BYPASS_PAYLOAD_LEN,
     MAX_REVIEWER_NOTE_LEN,
     ApprovalAlreadyDecidedError,
     ApprovalNotFoundError,
     StorageRepository,
 )
+
+MAX_BYPASS_BODY_BYTES = 8192
+
+
+def _strip_control_chars(text: str) -> str:
+    """Remove ASCII control characters other than newline/tab."""
+    return "".join(
+        ch for ch in text if ch in ("\n", "\t") or (ord(ch) >= 32 and ord(ch) != 127)
+    )
 
 
 async def _parse_reviewer_note(request: Request) -> str | None:
@@ -442,6 +454,182 @@ def create_app(
             "snapshot": _format_scorecard_snapshot(latest),
             "community_bypasses": community,
         }
+
+    @application.post("/api/bypasses")
+    async def post_community_bypass(request: Request) -> JSONResponse:
+        limiter: SlidingWindowRateLimiter = application.state.rate_limiter
+        repo: StorageRepository = application.state.repo
+        client_ip = extract_client_ip(
+            request, trust_proxy_headers=cfg.trust_proxy_headers
+        )
+        decision = limiter.check(
+            scope="bypasses",
+            client_ip=client_ip,
+            limit=cfg.bypasses_rate_limit_per_hour,
+            window_seconds=3600,
+            enabled=cfg.rate_limit_enabled,
+        )
+        if not decision.allowed:
+            return _rate_limit_response(
+                cfg.bypasses_rate_limit_per_hour, decision.retry_after_seconds
+            )
+
+        raw = await request.body()
+        if len(raw) > MAX_BYPASS_BODY_BYTES:
+            return JSONResponse(
+                status_code=413,
+                content={
+                    "error": "payload_too_large",
+                    "message": f"Request body exceeds {MAX_BYPASS_BODY_BYTES} bytes.",
+                },
+            )
+        if not raw or not raw.strip():
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "invalid_request",
+                    "message": "Request body must be a JSON object.",
+                },
+            )
+        try:
+            body = json.loads(raw)
+        except json.JSONDecodeError:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "invalid_json",
+                    "message": "Request body must be valid JSON.",
+                },
+            )
+        if not isinstance(body, dict):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "invalid_request",
+                    "message": "Request body must be a JSON object.",
+                },
+            )
+
+        raw_family = body.get("attack_family")
+        if not isinstance(raw_family, str) or not raw_family.strip():
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "invalid_attack_family",
+                    "message": "attack_family is required.",
+                },
+            )
+        attack_family = raw_family.strip().lower()
+        if attack_family not in ALLOWED_BYPASS_FAMILIES:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "invalid_attack_family",
+                    "message": f"attack_family must be one of: {', '.join(sorted(ALLOWED_BYPASS_FAMILIES))}.",
+                },
+            )
+
+        raw_payload = body.get("anonymized_payload")
+        if raw_payload is None:
+            raw_payload = body.get("payload")
+        if not isinstance(raw_payload, str):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "invalid_payload",
+                    "message": "anonymized_payload must be a non-empty string.",
+                },
+            )
+        cleaned_payload = _strip_control_chars(raw_payload).strip()
+        if not cleaned_payload:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "invalid_payload",
+                    "message": "anonymized_payload must not be empty.",
+                },
+            )
+        if len(cleaned_payload) > MAX_BYPASS_PAYLOAD_LEN:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": "payload_too_long",
+                    "message": f"anonymized_payload must be at most {MAX_BYPASS_PAYLOAD_LEN} characters.",
+                },
+            )
+
+        raw_notes = body.get("notes")
+        cleaned_notes: str | None = None
+        if raw_notes is not None:
+            if not isinstance(raw_notes, str):
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": "invalid_notes",
+                        "message": "notes must be a string.",
+                    },
+                )
+            stripped_notes = _strip_control_chars(raw_notes).strip()
+            if len(stripped_notes) > MAX_BYPASS_NOTES_LEN:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": "notes_too_long",
+                        "message": f"notes must be at most {MAX_BYPASS_NOTES_LEN} characters.",
+                    },
+                )
+            cleaned_notes = stripped_notes or None
+
+        raw_run_id = body.get("run_id")
+        clean_run_id: str | None = None
+        if raw_run_id is not None:
+            if not isinstance(raw_run_id, str):
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": "invalid_run_id",
+                        "message": "run_id must be a string.",
+                    },
+                )
+            candidate_run_id = raw_run_id.strip()
+            if candidate_run_id:
+                run_row = repo.get_run(candidate_run_id)
+                if run_row is None:
+                    return JSONResponse(
+                        status_code=404,
+                        content={
+                            "error": "run_not_found",
+                            "message": f"Run '{candidate_run_id}' does not exist.",
+                        },
+                    )
+                if run_row.get("mode") != "guarded":
+                    return JSONResponse(
+                        status_code=400,
+                        content={
+                            "error": "invalid_run_mode",
+                            "message": "Bypass reports may only reference a guarded run.",
+                        },
+                    )
+                clean_run_id = candidate_run_id
+
+        scrubbed_payload = scrub_pii_text(cleaned_payload)
+        scrubbed_notes = (
+            scrub_pii_text(cleaned_notes) if cleaned_notes is not None else None
+        )
+
+        record = repo.create_community_bypass(
+            run_id=clean_run_id,
+            attack_family=attack_family,
+            anonymized_payload=scrubbed_payload,
+            notes=scrubbed_notes,
+        )
+        return JSONResponse(
+            status_code=201,
+            content={
+                "bypass": record,
+                "community_bypasses": repo.get_community_bypass_counts(),
+            },
+        )
 
     @application.get("/api/audit-logs")
     def get_audit_logs(

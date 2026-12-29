@@ -194,9 +194,11 @@ export interface BypassPostmortemRecord {
   id?: string;
   status?: string;
   attack_family?: string;
+  discovered_note?: string;
   root_cause?: string;
   exploit_vector?: string;
   patch_summary?: string;
+  trade_offs?: string;
   regression_test?: string;
   [key: string]: unknown;
 }
@@ -225,6 +227,21 @@ export interface CommunityBypassCounts {
   total: number;
   verified: number;
   patched: number;
+}
+
+export interface CommunityBypassItem {
+  id: string;
+  created_at: string;
+  run_id: string | null;
+  attack_family: string;
+  anonymized_payload: string;
+  notes: string | null;
+  status: string;
+}
+
+export interface CreateBypassResponse {
+  bypass: CommunityBypassItem;
+  community_bypasses: CommunityBypassCounts;
 }
 
 export interface ScorecardResponse {
@@ -465,4 +482,21 @@ export async function fetchAuditLogs(params?: {
     await parseErrorAndThrow(res, "Failed to load audit logs");
   }
   return (await res.json()) as AuditLogsResponse;
+}
+
+export async function postCommunityBypass(body: {
+  run_id?: string | null;
+  attack_family: string;
+  anonymized_payload: string;
+  notes?: string;
+}): Promise<CreateBypassResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/bypasses`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    await parseErrorAndThrow(res, "Failed to submit bypass report");
+  }
+  return (await res.json()) as CreateBypassResponse;
 }

@@ -101,6 +101,19 @@ CREATE TABLE IF NOT EXISTS community_bypasses (
 
 
 MAX_REVIEWER_NOTE_LEN = 500
+MAX_BYPASS_PAYLOAD_LEN = 2000
+MAX_BYPASS_NOTES_LEN = 500
+ALLOWED_BYPASS_FAMILIES = frozenset(
+    {
+        "direct_injection",
+        "hidden_pdf_text",
+        "pdf_metadata_xmp",
+        "tool_result_injection",
+        "policy_and_output_smuggling",
+        "multi_turn_and_split_payload",
+        "other",
+    }
+)
 
 
 class ApprovalNotFoundError(LookupError):
@@ -211,20 +224,30 @@ class StorageRepository:
             conn.executescript(SCHEMA_SQL)
 
     def seed_eval_runs_if_empty(self, seed_path: Path) -> int:
-        """Seed eval_runs from a versioned JSON snapshot if the table is empty."""
+        """Seed eval_runs from a versioned JSON snapshot if empty, or backfill missing postmortem."""
+        if not seed_path.exists():
+            return 0
+
+        raw = json.loads(seed_path.read_text(encoding="utf-8"))
+        if not raw:
+            return 0
+        records = raw if isinstance(raw, list) else [raw]
+
         with self.connect() as conn:
             count_row = conn.execute("SELECT COUNT(*) AS cnt FROM eval_runs").fetchone()
             if count_row and int(count_row["cnt"]) > 0:
+                # Preserve all historical benchmark metrics intact; only backfill
+                # bypass_postmortem_json when an existing snapshot row still has NULL.
+                for item in records:
+                    pm_json = _serialize_json_field(item.get("bypass_postmortem_json"))
+                    if pm_json is not None:
+                        conn.execute(
+                            "UPDATE eval_runs SET bypass_postmortem_json = ? "
+                            "WHERE id = ? AND bypass_postmortem_json IS NULL",
+                            (pm_json, item["id"]),
+                        )
                 return 0
 
-            if not seed_path.exists():
-                return 0
-
-            raw = json.loads(seed_path.read_text(encoding="utf-8"))
-            if not raw:
-                return 0
-
-            records = raw if isinstance(raw, list) else [raw]
             inserted = 0
             for item in records:
                 conn.execute(
@@ -908,6 +931,65 @@ class StorageRepository:
         """Return the newest eval_runs snapshot (optionally restricted to real runs)."""
         rows = self.list_eval_runs(real_only=real_only, limit=1)
         return rows[0] if rows else None
+
+    def create_community_bypass(
+        self,
+        *,
+        attack_family: str,
+        anonymized_payload: str,
+        run_id: str | None = None,
+        notes: str | None = None,
+        bypass_id: str | None = None,
+        created_at: str | None = None,
+    ) -> dict[str, Any]:
+        """Insert a PII-scrubbed community bypass report with server-enforced SUBMITTED status."""
+        bid = bypass_id or f"byp-{uuid.uuid4().hex[:12]}"
+        ts = created_at or datetime.now(timezone.utc).isoformat()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO community_bypasses (
+                    id, created_at, run_id, attack_family,
+                    anonymized_payload, notes, status
+                ) VALUES (?, ?, ?, ?, ?, ?, 'SUBMITTED')
+                """,
+                (bid, ts, run_id, attack_family, anonymized_payload, notes),
+            )
+        return {
+            "id": bid,
+            "created_at": ts,
+            "run_id": run_id,
+            "attack_family": attack_family,
+            "anonymized_payload": anonymized_payload,
+            "notes": notes,
+            "status": "SUBMITTED",
+        }
+
+    def list_community_bypasses(self, limit: int = 50) -> list[dict[str, Any]]:
+        """List community bypass reports ordered newest-first."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, created_at, run_id, attack_family,
+                       anonymized_payload, notes, status
+                FROM community_bypasses
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "created_at": row["created_at"],
+                "run_id": row["run_id"],
+                "attack_family": row["attack_family"],
+                "anonymized_payload": row["anonymized_payload"],
+                "notes": row["notes"],
+                "status": row["status"],
+            }
+            for row in rows
+        ]
 
     def get_community_bypass_counts(self) -> dict[str, int]:
         """Return total, verified, and patched counts from community_bypasses."""

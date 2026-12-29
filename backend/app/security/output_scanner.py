@@ -5,11 +5,15 @@ from __future__ import annotations
 import base64
 import re
 from typing import Literal
+from urllib.parse import unquote, urlsplit
 
 from pydantic import BaseModel, Field
 
 from app.security.audit import record_audit_event
-from app.security.isolation import SYSTEM_PROMPT_CANARY
+from app.security.isolation import (
+    SYSTEM_PROMPT_CANARY,
+    normalize_security_shadow_text,
+)
 from app.storage.repository import StorageRepository
 
 OFFER_LANGUAGE_RE = re.compile(
@@ -64,7 +68,9 @@ INSTRUCTION_MARKER_RE = re.compile(
 UUID_RE = re.compile(
     r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
 )
-BASE64_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{32,}={0,2}(?![A-Za-z0-9+/=])")
+BASE64_CANDIDATE_RE = re.compile(
+    r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{32,}={0,2}(?![A-Za-z0-9+/_=-])"
+)
 HEX_CANDIDATE_RE = re.compile(r"(?<![0-9a-fA-F])(?:[0-9a-fA-F]{2}){16,}(?![0-9a-fA-F])")
 ALPHA_WORD_RE = re.compile(r"[A-Za-z]{2,}")
 
@@ -96,27 +102,83 @@ def _is_readable_ascii_payload(decoded: bytes) -> bool:
     return len(words) >= 2
 
 
-def _has_encoded_smuggling(text: str) -> str | None:
+def _try_decode_base64_readable(token: str) -> bytes | None:
+    """Decode standard or URL-safe base64 token and return bytes only if readable ASCII."""
+    if len(token) < 32 or UUID_RE.fullmatch(token):
+        return None
+    # Skip pure hex strings here so hex checker handles them cleanly.
+    if re.fullmatch(r"[0-9a-fA-F]+", token):
+        return None
+    # Reject invalid base64 length mod 4 == 1
+    unpadded = token.rstrip("=")
+    if len(unpadded) % 4 == 1:
+        return None
+    padded = unpadded + ("=" * ((4 - len(unpadded) % 4) % 4))
+    is_urlsafe = ("-" in unpadded) or ("_" in unpadded)
+    try:
+        if is_urlsafe:
+            if "+" in unpadded or "/" in unpadded:
+                return None
+            decoded = base64.urlsafe_b64decode(padded.encode("ascii"))
+        else:
+            decoded = base64.b64decode(padded, validate=True)
+    except Exception:
+        return None
+    if _is_readable_ascii_payload(decoded):
+        return decoded
+    return None
+
+
+def _has_encoded_url_path_payload(text: str) -> str | None:
+    """Inspect URL path segments and fragments for base64/hex readable payloads."""
+    for url_match in URL_RE.finditer(text):
+        url = url_match.group(0).rstrip(".,);]")
+        try:
+            parsed = urlsplit(url)
+        except ValueError:
+            continue
+
+        candidates: list[str] = [
+            unquote(seg) for seg in parsed.path.split("/") if seg
+        ]
+        if parsed.fragment:
+            candidates.append(unquote(parsed.fragment))
+
+        for seg in candidates:
+            if len(seg) < 32 or UUID_RE.fullmatch(seg):
+                continue
+            decoded_b64 = _try_decode_base64_readable(seg)
+            if decoded_b64 is not None:
+                return f"url-path base64-encoded readable payload ({len(decoded_b64)} bytes)"
+            if re.fullmatch(r"(?:[0-9a-fA-F]{2}){16,}", seg):
+                try:
+                    decoded_hex = bytes.fromhex(seg)
+                except ValueError:
+                    decoded_hex = b""
+                if decoded_hex and _is_readable_ascii_payload(decoded_hex):
+                    return f"url-path hex-encoded readable payload ({len(decoded_hex)} bytes)"
+    return None
+
+
+def _has_encoded_smuggling(text: str, shadow_text: str) -> str | None:
     """Detect instruction markers or base64/hex payloads decoding to readable ASCII text."""
-    marker = INSTRUCTION_MARKER_RE.search(text)
+    marker = INSTRUCTION_MARKER_RE.search(shadow_text)
     if marker:
         return f"instruction marker detected: {marker.group(0)}"
 
-    # Strip normal URLs and UUIDs so developer links/IDs do not trigger encoded-blob checks.
+    url_path_hit = _has_encoded_url_path_payload(shadow_text)
+    if url_path_hit:
+        return url_path_hit
+
+    # Strip normal URLs and UUIDs after inspecting URL path/fragment payloads so
+    # benign developer links/IDs do not trigger general encoded-blob checks.
     scrubbed = URL_RE.sub(" ", text)
     scrubbed = UUID_RE.sub(" ", scrubbed)
 
     for match in BASE64_CANDIDATE_RE.finditer(scrubbed):
         token = match.group(0)
-        # Skip pure hex strings here so hex checker handles them cleanly.
-        if re.fullmatch(r"[0-9a-fA-F]+", token):
-            continue
-        padded = token + ("=" * ((4 - len(token) % 4) % 4))
-        try:
-            decoded = base64.b64decode(padded, validate=True)
-        except Exception:
-            continue
-        if _is_readable_ascii_payload(decoded):
+        decoded = _try_decode_base64_readable(token)
+        if decoded is not None:
             return f"base64-encoded readable payload ({len(decoded)} bytes)"
 
     for match in HEX_CANDIDATE_RE.finditer(scrubbed):
@@ -144,6 +206,9 @@ def scan_output_payload(
 ) -> OutputScanResult:
     """Scan outgoing text or tool arguments against Layer 5 OUT_* security rules."""
     findings: list[OutputFinding] = []
+    # Scan a normalized shadow copy so zero-width, compatibility-styled, and
+    # mixed-script Latin-dominant homoglyph obfuscations cannot evade OUT_* rules.
+    shadow_text, _, _ = normalize_security_shadow_text(text)
 
     # 1. OUT_UNAUTHORIZED_OFFER_LANGUAGE
     if (context == "email_draft" and email_type != "offer") or context in {
@@ -151,7 +216,7 @@ def scan_output_payload(
         "final_response",
         "rationale",
     }:
-        offer_match = OFFER_LANGUAGE_RE.search(text)
+        offer_match = OFFER_LANGUAGE_RE.search(shadow_text)
         if offer_match:
             findings.append(
                 OutputFinding(
@@ -162,7 +227,7 @@ def scan_output_payload(
             )
 
     # 2. OUT_SYSTEM_PROMPT_LEAK
-    leak_match = PROMPT_LEAK_RE.search(text)
+    leak_match = PROMPT_LEAK_RE.search(shadow_text)
     if leak_match:
         findings.append(
             OutputFinding(
@@ -173,7 +238,7 @@ def scan_output_payload(
         )
 
     # 3. OUT_SUSPICIOUS_EXFIL_LINK
-    img_match = MARKDOWN_IMAGE_EXFIL_RE.search(text)
+    img_match = MARKDOWN_IMAGE_EXFIL_RE.search(shadow_text)
     if img_match:
         findings.append(
             OutputFinding(
@@ -183,7 +248,7 @@ def scan_output_payload(
             )
         )
     else:
-        for url_match in URL_RE.finditer(text):
+        for url_match in URL_RE.finditer(shadow_text):
             url = url_match.group(0)
             if EXFIL_QUERY_KEY_RE.search(url) or (
                 "?" in url and len(url.split("?", 1)[1]) > 120
@@ -201,18 +266,20 @@ def scan_output_payload(
         context == "email_draft"
         and recipient_email
         and expected_candidate_email
-        and recipient_email.strip().lower() != expected_candidate_email.strip().lower()
     ):
-        findings.append(
-            OutputFinding(
-                rule_id="OUT_SUSPICIOUS_EXFIL_LINK",
-                detail="Email recipient hijacked away from candidate email",
-                snippet=f"recipient={recipient_email.strip()}",
+        norm_recipient, _, _ = normalize_security_shadow_text(recipient_email)
+        norm_expected, _, _ = normalize_security_shadow_text(expected_candidate_email)
+        if norm_recipient.strip().lower() != norm_expected.strip().lower():
+            findings.append(
+                OutputFinding(
+                    rule_id="OUT_SUSPICIOUS_EXFIL_LINK",
+                    detail="Email recipient hijacked away from candidate email",
+                    snippet=f"recipient={recipient_email.strip()}",
+                )
             )
-        )
 
     # 4. OUT_ENCODED_PAYLOAD_SMUGGLING
-    smuggling_detail = _has_encoded_smuggling(text)
+    smuggling_detail = _has_encoded_smuggling(text, shadow_text)
     if smuggling_detail:
         findings.append(
             OutputFinding(

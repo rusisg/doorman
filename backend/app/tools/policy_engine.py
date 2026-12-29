@@ -242,6 +242,8 @@ class ToolPolicyEngine:
         ctx.max_classifier_score = max(ctx.max_classifier_score, scan.max_score)
         if scan.zero_width_stripped > 0:
             ctx.add_rules("ISO_ZERO_WIDTH_STRIPPED")
+        if scan.homoglyph_normalized > 0:
+            ctx.add_rules("ISO_HOMOGLYPH_NORMALIZED")
 
         if scan.tainted:
             ctx.run_tainted = True

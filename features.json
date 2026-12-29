@@ -97,7 +97,7 @@
       "POST /api/bypasses accepts opt-in anonymized bypass reports from / (PII-scrubbed) and displays verified community count on /scorecard",
       "Re-running python -m app.eval.run_benchmark reflects the patched defense and updates eval_runs + backend/data/seed_benchmark.json"
     ],
-    "status": "pending"
+    "status": "passing"
   },
   {
     "id": "F09-lean-telemetry-and-launch-hardening",
