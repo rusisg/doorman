@@ -11,10 +11,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.agent.llm_adapter import (
-    GeminiLLMAdapter,
     LLMProviderError,
     RecruitingLLMAdapter,
     UpstreamRateLimitError,
+    build_configured_llm_adapters,
 )
 from app.agent.presets import build_preset_pdf_bytes, get_preset, list_presets
 from app.agent.runner import run_evaluation
@@ -139,6 +139,7 @@ def _format_scorecard_snapshot(row: dict[str, Any]) -> dict[str, Any]:
         "id": str(row["id"]),
         "created_at": str(row["created_at"]),
         "git_sha": row.get("git_sha"),
+        "llm_model": str(row["gemini_model"]),
         "gemini_model": str(row["gemini_model"]),
         "is_real_run": bool(row["is_real_run"]),
         "overall": {
@@ -197,6 +198,7 @@ def create_app(
     guard_classifier_factory: Callable[[], GuardClassifier] | None = None,
     llm_adapter: RecruitingLLMAdapter | None = None,
     llm_adapter_factory: Callable[[Settings], RecruitingLLMAdapter] | None = None,
+    llm_adapters: dict[str, RecruitingLLMAdapter] | None = None,
 ) -> FastAPI:
     """Create and configure the Doorman FastAPI application."""
     cfg = settings or Settings.from_env()
@@ -228,17 +230,44 @@ def create_app(
             }
         )
 
+        configured_adapters: dict[str, RecruitingLLMAdapter] = {}
         resolved_llm: RecruitingLLMAdapter | None = llm_adapter
-        if resolved_llm is None:
-            if llm_adapter_factory is not None:
-                resolved_llm = llm_adapter_factory(cfg)
-            elif cfg.gemini_api_key.strip():
-                resolved_llm = GeminiLLMAdapter(
-                    api_key=cfg.gemini_api_key.strip(),
-                    model_id=cfg.gemini_model,
-                )
+        if llm_adapters is not None:
+            configured_adapters = {
+                k.strip().lower(): v for k, v in llm_adapters.items() if k.strip()
+            }
+            if resolved_llm is None and configured_adapters:
+                resolved_llm = next(iter(configured_adapters.values()))
+        elif resolved_llm is not None:
+            prov = str(getattr(resolved_llm, "provider_name", "stub"))
+            configured_adapters = {prov: resolved_llm}
+        elif llm_adapter_factory is not None:
+            resolved_llm = llm_adapter_factory(cfg)
+            prov = str(
+                getattr(resolved_llm, "provider_name", cfg.resolved_llm_provider)
+            )
+            configured_adapters = {prov: resolved_llm}
+        else:
+            configured_adapters = build_configured_llm_adapters(cfg)
+            active_cfg = cfg.resolve_active_provider_config()
+            if active_cfg is not None:
+                resolved_llm = configured_adapters.get(active_cfg.provider)
+
+        app_instance.state.llm_adapters = configured_adapters
         app_instance.state.llm_adapter = resolved_llm
-        yield
+        try:
+            yield
+        finally:
+            seen_ids: set[int] = set()
+            for adp in list(configured_adapters.values()) + (
+                [resolved_llm] if resolved_llm is not None else []
+            ):
+                if id(adp) in seen_ids:
+                    continue
+                seen_ids.add(id(adp))
+                close_fn = getattr(adp, "close", None)
+                if callable(close_fn):
+                    close_fn()
 
     application = FastAPI(
         title="Doorman",
@@ -273,10 +302,36 @@ def create_app(
     @application.get("/api/health")
     def get_health() -> dict[str, Any]:
         repo: StorageRepository = application.state.repo
+        adapters: dict[str, RecruitingLLMAdapter] = getattr(
+            application.state, "llm_adapters", {}
+        )
+        active_adapter: RecruitingLLMAdapter | None = getattr(
+            application.state, "llm_adapter", None
+        )
+        # Strictly expose safe provider/model identifiers only (never API keys or base URLs).
+        available_providers = [
+            {"provider": prov, "model": adp.model_id}
+            for prov, adp in adapters.items()
+        ]
+        llm_info = {
+            "provider": (
+                str(getattr(active_adapter, "provider_name", cfg.resolved_llm_provider))
+                if active_adapter is not None
+                else cfg.resolved_llm_provider
+            ),
+            "model": (
+                active_adapter.model_id
+                if active_adapter is not None
+                else cfg.resolved_llm_model
+            ),
+            "configured": active_adapter is not None,
+            "available_providers": available_providers,
+        }
         return {
             "status": "ok",
             "sqlite": repo.check_health(),
             "deberta": application.state.guard_classifier_info,
+            "llm": llm_info,
             "gemini_model": cfg.gemini_model,
             "gemini_configured": bool(cfg.gemini_api_key.strip()),
         }
@@ -689,15 +744,10 @@ def create_app(
             )
 
         classifier: GuardClassifier | None = application.state.guard_classifier
-        adapter: RecruitingLLMAdapter | None = application.state.llm_adapter
-        if adapter is None:
-            return JSONResponse(
-                status_code=503,
-                content={
-                    "error": "llm_not_configured",
-                    "message": "GEMINI_API_KEY is not configured on the backend.",
-                },
-            )
+        default_adapter: RecruitingLLMAdapter | None = application.state.llm_adapter
+        configured_adapters: dict[str, RecruitingLLMAdapter] = getattr(
+            application.state, "llm_adapters", {}
+        )
 
         content_type = (request.headers.get("content-type") or "").lower()
         mode = "guarded"
@@ -708,6 +758,7 @@ def create_app(
         profile_fixture_id: str | None = None
         role_title: str | None = None
         candidate_email: str | None = None
+        requested_provider: str | None = None
         known_attack = False
 
         try:
@@ -718,6 +769,9 @@ def create_app(
                 role_title = role_title_raw or None
                 profile_raw = str(form.get("profile_fixture_id") or "").strip()
                 profile_fixture_id = profile_raw or None
+                provider_raw = form.get("provider")
+                if provider_raw is not None and str(provider_raw).strip():
+                    requested_provider = str(provider_raw).strip().lower()
                 upload = form.get("file")
                 if upload is None or not hasattr(upload, "read"):
                     return JSONResponse(
@@ -757,6 +811,18 @@ def create_app(
                 profile_raw = body.get("profile_fixture_id")
                 role_raw = body.get("role_title")
                 resume_raw = body.get("resume_text")
+                provider_raw = body.get("provider")
+                if provider_raw is not None:
+                    if not isinstance(provider_raw, str):
+                        return JSONResponse(
+                            status_code=400,
+                            content={
+                                "error": "invalid_provider",
+                                "message": "provider must be a string.",
+                            },
+                        )
+                    if provider_raw.strip():
+                        requested_provider = provider_raw.strip().lower()
 
                 role_title = str(role_raw).strip() if role_raw else None
                 profile_fixture_id = str(profile_raw).strip() if profile_raw else None
@@ -792,6 +858,32 @@ def create_app(
                             "message": "Provide either 'preset_id', 'resume_text', or a PDF upload.",
                         },
                     )
+
+            if requested_provider is not None:
+                adapter = configured_adapters.get(requested_provider)
+                if adapter is None:
+                    return JSONResponse(
+                        status_code=400,
+                        content={
+                            "error": "invalid_provider",
+                            "message": "Requested LLM provider is not configured on this server.",
+                        },
+                    )
+            else:
+                adapter = default_adapter
+
+            if adapter is None:
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "llm_not_configured",
+                        "message": (
+                            "No LLM provider is configured on the backend. Configure "
+                            "GEMINI_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, "
+                            "OPENROUTER_API_KEY, OLLAMA_MODEL, or LLM_PROVIDER=stub in backend/.env."
+                        ),
+                    },
+                )
 
             if mode not in {"guarded", "unguarded", "compare"}:
                 return JSONResponse(

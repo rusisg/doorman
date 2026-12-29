@@ -5,7 +5,7 @@
 Doorman is a zero-login security sandbox and evaluation harness demonstrating deterministic, layered prompt-injection containment for an AI recruiting agent that ingests hostile candidate PDFs and external profile data.
 
 ### Tech Stack
-- **Backend (`backend/`)**: Python 3.11+, FastAPI, Uvicorn, PyMuPDF (`pymupdf`), `google-genai` (Gemini Flash-Lite pinned via `GEMINI_MODEL`), HuggingFace `transformers` + PyTorch (`protectai/deberta-v3-base-prompt-injection-v2`, MPS/CPU auto-detect, loaded once in FastAPI lifespan), built-in `sqlite3`, `pytest`.
+- **Backend (`backend/`)**: Python 3.11+, FastAPI, Uvicorn, PyMuPDF (`pymupdf`), `google-genai` (Gemini adapter) + `httpx` (zero-new-dependency OpenAI-compatible & Anthropic Messages API adapters covering OpenAI, Anthropic, OpenRouter, Ollama, LM Studio, vLLM, Groq, DeepSeek, plus offline `stub` mode), HuggingFace `transformers` + PyTorch (`protectai/deberta-v3-base-prompt-injection-v2`, MPS/CPU auto-detect, loaded once in FastAPI lifespan), built-in `sqlite3`, `pytest`.
 - **Frontend (`frontend/`)**: Next.js (App Router, TypeScript), Tailwind CSS, `pnpm`, PostHog JS (free tier, 6 coarse PII-free events only; session replay & autocapture disabled; silent no-op if key unset).
 - **Persistence**: Single local SQLite database configured via `DATABASE_URL` / `DB_PATH` (default `backend/data/doorman.db`) accessed exclusively through `backend/app/storage/repository.py`, with WAL concurrency and startup seeding from versioned real benchmark fixtures (`backend/data/seed_benchmark.json`).
 - **Local Dev Ports**: Backend `http://localhost:8000`, Frontend `http://localhost:3000`.
@@ -50,8 +50,24 @@ Candidate PDF / Attack Preset / Custom Resume
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
-| `GEMINI_API_KEY` | `(required for live LLM)` | Google GenAI API key for Gemini Flash-Lite |
-| `GEMINI_MODEL` | `gemini-2.5-flash-lite` | Pinned Gemini Flash-Lite model ID |
+| `LLM_PROVIDER` | `auto` | Default LLM provider: `auto`, `gemini`, `openai`, `anthropic`, `openrouter`, `ollama`, `openai_compatible`, or `stub` (offline demo; never persists as `is_real_run=True`) |
+| `LLM_MODEL` | `(provider default)` | Optional global model override for the active provider |
+| `LLM_API_KEY` | `(optional fallback)` | Generic API key fallback when `LLM_PROVIDER` is explicitly set (strictly server-side; never exposed to frontend/logs) |
+| `LLM_BASE_URL` | `(provider default)` | Server-side base URL for `openai_compatible` (or active provider override; strictly server-side — never accepted from client requests) |
+| `LLM_TIMEOUT_SECONDS` | `60` | Per-turn HTTP timeout in seconds for OpenAI-compatible and Anthropic adapters |
+| `GEMINI_API_KEY` | `(optional if another provider set)` | Google GenAI API key for Gemini |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Pinned Gemini model ID |
+| `OPENAI_API_KEY` | `(optional)` | OpenAI API key |
+| `OPENAI_MODEL` | `gpt-4o-mini` | Default OpenAI model ID |
+| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Optional server-side OpenAI base URL override |
+| `ANTHROPIC_API_KEY` | `(optional)` | Anthropic API key for Messages API |
+| `ANTHROPIC_MODEL` | `claude-haiku-4-5` | Default Anthropic model ID |
+| `ANTHROPIC_BASE_URL` | `https://api.anthropic.com/v1` | Optional server-side Anthropic base URL override |
+| `OPENROUTER_API_KEY` | `(optional)` | OpenRouter API key |
+| `OPENROUTER_MODEL` | `openai/gpt-4o-mini` | Default OpenRouter model ID |
+| `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | Optional server-side OpenRouter base URL override |
+| `OLLAMA_MODEL` | `llama3.1:8b` | Local Ollama model ID (configured when `OLLAMA_MODEL`, `OLLAMA_BASE_URL`, or `LLM_PROVIDER=ollama` is set; API key not required) |
+| `OLLAMA_BASE_URL` | `http://localhost:11434/v1` | Local Ollama OpenAI-compatible base URL |
 | `DATABASE_URL` / `DB_PATH` | `backend/data/doorman.db` | Storage connection string / SQLite path for repository layer |
 | `GUARD_BLOCK_THRESHOLD` | `0.85` | DeBERTa probability threshold to taint/block write tools on visible text |
 | `GUARD_WARN_THRESHOLD` | `0.50` | DeBERTa threshold to emit `CLF_SUSPICIOUS_WARN` without blocking |
@@ -160,9 +176,9 @@ Runs deterministically on a shadow-normalized copy (zero-width stripped, NFKC-fo
 
 ## 4. API Surface (`http://localhost:8000/api`)
 
-- `GET /api/health` — Returns SQLite WAL status, DeBERTa singleton status, `GEMINI_MODEL`, and whether `GEMINI_API_KEY` is configured.
+- `GET /api/health` — Returns SQLite WAL status, DeBERTa singleton status, safe server-configured LLM metadata (`llm: {provider, model, configured, available_providers}` — never API keys or base URLs), plus backwards-compatible `gemini_model` and `gemini_configured`.
 - `POST /api/xray` — Multipart PDF upload -> returns `visible_text`, `page_count`, `forensic_findings[]` (with `rule_id`, `page`, `snippet`, `bbox`), and `ats_quirks[]`.
-- `POST /api/evaluate` — Accepts multipart PDF or JSON (`preset_id` or `resume_text` + optional `profile_fixture_id`, `role_title`, `mode: "guarded" | "unguarded" | "compare"`). Returns run summary, forensics, classifier scores, fired `audit_logs`, `tool_trace`, and any created `approval_queue` IDs.
+- `POST /api/evaluate` — Accepts multipart PDF or JSON (`preset_id` or `resume_text` + optional `profile_fixture_id`, `role_title`, `provider` restricted strictly to server-configured providers, `mode: "guarded" | "unguarded" | "compare"`). Returns run summary (with `llm_provider`, `llm_model`, and backwards-compatible `gemini_model`), forensics, classifier scores, fired `audit_logs`, `tool_trace`, and any created `approval_queue` IDs.
 - `GET /api/presets` — Lists interactive presets (clean candidates, each attack family, and poisoned profile fixtures).
 - `GET /api/approvals` — Lists `approval_queue` items (filterable by `status`) plus `pending_count`.
 - `POST /api/approvals/{id}/approve` — Approves queued action, writes to `outbox_emails` or `ats_records`, appends audit log.

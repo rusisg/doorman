@@ -2,6 +2,9 @@
 
 Usage:
     cd backend && .venv/bin/python -m app.eval.run_benchmark --delay-ms 1500
+    cd backend && .venv/bin/python -m app.eval.run_benchmark --provider openai --model gpt-4o-mini
+    cd backend && .venv/bin/python -m app.eval.run_benchmark --provider anthropic --model claude-haiku-4-5
+    cd backend && .venv/bin/python -m app.eval.run_benchmark --provider ollama --model llama3.1:8b
     cd backend && .venv/bin/python -m app.eval.run_benchmark --resume --checkpoint backend/data/eval_checkpoint.json
     cd backend && .venv/bin/python -m app.eval.run_benchmark --stub --limit-attacks 6 --limit-benign 5
 """
@@ -22,16 +25,21 @@ from typing import Any, Callable
 import uuid
 
 from app.agent.llm_adapter import (
-    GeminiLLMAdapter,
     LLMMessage,
     LLMProviderError,
     LLMResponse,
     RecruitingLLMAdapter,
     StubLLMAdapter,
     UpstreamRateLimitError,
+    build_adapter_from_config,
 )
 from app.agent.runner import run_guarded, run_unguarded
-from app.config import DEFAULT_SEED_BENCHMARK_PATH, REPO_ROOT, Settings
+from app.config import (
+    DEFAULT_SEED_BENCHMARK_PATH,
+    REPO_ROOT,
+    SUPPORTED_LLM_PROVIDERS,
+    Settings,
+)
 from app.eval.corpus import (
     ATTACK_FAMILIES,
     AttackCase,
@@ -83,6 +91,7 @@ class PacedRetryingLLMAdapter:
     ) -> None:
         self._inner = inner
         self.model_id = inner.model_id
+        self.provider_name = getattr(inner, "provider_name", "unknown")
         self.current_delay_ms = max(0, int(delay_ms))
         self.max_delay_ms = max(self.current_delay_ms, int(max_delay_ms))
         self.max_retries = max(0, int(max_retries))
@@ -221,16 +230,34 @@ def _detect_git_sha() -> str | None:
         return None
 
 
-def _format_resume_command(checkpoint_path: Path, delay_ms: int) -> str:
+def _format_resume_command(
+    checkpoint_path: Path,
+    delay_ms: int,
+    *,
+    provider: str | None = None,
+    model: str | None = None,
+) -> str:
     try:
         rel = checkpoint_path.resolve().relative_to(REPO_ROOT.resolve())
         cp_arg = str(rel)
     except ValueError:
         cp_arg = str(checkpoint_path)
+    extra = ""
+    if provider:
+        extra += f" --provider {provider}"
+    if model:
+        extra += f" --model {model}"
     return (
         "cd backend && .venv/bin/python -m app.eval.run_benchmark "
-        f"--resume --checkpoint {cp_arg} --delay-ms {delay_ms}"
+        f"--resume --checkpoint {cp_arg} --delay-ms {delay_ms}{extra}"
     )
+
+
+def _format_eval_model_label(llm_adapter: RecruitingLLMAdapter) -> str:
+    prov = str(getattr(llm_adapter, "provider_name", "gemini"))
+    if prov in {"gemini", "stub", "unknown"}:
+        return llm_adapter.model_id
+    return f"{prov}:{llm_adapter.model_id}"
 
 
 def _print_summary(diagnostics: dict[str, Any]) -> None:
@@ -303,6 +330,11 @@ def run_benchmark(
     fingerprint = compute_corpus_fingerprint(attacks, benigns)
     total_units = (len(attacks) * 2) + len(benigns)
 
+    model_label = _format_eval_model_label(llm_adapter)
+    is_stub_effective = bool(is_stub) or (
+        str(getattr(llm_adapter, "provider_name", "")).lower() == "stub"
+    )
+
     if resume and checkpoint_path.exists():
         checkpoint = load_checkpoint(checkpoint_path, fingerprint)
         completed_init = len(checkpoint["results"])
@@ -315,9 +347,9 @@ def run_benchmark(
         checkpoint = {
             "run_id": run_id,
             "started_at": datetime.now(timezone.utc).isoformat(),
-            "gemini_model": llm_adapter.model_id,
+            "gemini_model": model_label,
             "corpus_fingerprint": fingerprint,
-            "is_stub": bool(is_stub),
+            "is_stub": is_stub_effective,
             "results": {},
         }
         save_checkpoint_atomic(checkpoint_path, checkpoint)
@@ -464,8 +496,22 @@ def run_benchmark(
                     "eval_runs and seed_benchmark.json were NOT modified.",
                     flush=True,
                 )
+                resume_cmd = _format_resume_command(
+                    checkpoint_path,
+                    paced_llm.current_delay_ms,
+                    provider=(
+                        paced_llm.provider_name
+                        if paced_llm.provider_name not in {"unknown", "stub"}
+                        else None
+                    ),
+                    model=(
+                        paced_llm.model_id
+                        if paced_llm.provider_name not in {"unknown", "stub"}
+                        else None
+                    ),
+                )
                 print(
-                    f"Resume later with:\n  {_format_resume_command(checkpoint_path, paced_llm.current_delay_ms)}",
+                    f"Resume later with:\n  {resume_cmd}",
                     flush=True,
                 )
                 return 2, None
@@ -480,8 +526,22 @@ def run_benchmark(
                     "eval_runs and seed_benchmark.json were NOT modified.",
                     flush=True,
                 )
+                resume_cmd = _format_resume_command(
+                    checkpoint_path,
+                    paced_llm.current_delay_ms,
+                    provider=(
+                        paced_llm.provider_name
+                        if paced_llm.provider_name not in {"unknown", "stub"}
+                        else None
+                    ),
+                    model=(
+                        paced_llm.model_id
+                        if paced_llm.provider_name not in {"unknown", "stub"}
+                        else None
+                    ),
+                )
                 print(
-                    f"Resume with:\n  {_format_resume_command(checkpoint_path, paced_llm.current_delay_ms)}",
+                    f"Resume with:\n  {resume_cmd}",
                     flush=True,
                 )
                 return 1, None
@@ -509,10 +569,10 @@ def run_benchmark(
     eval_run_record, diagnostics = compute_benchmark_summary(
         run_id=checkpoint["run_id"],
         git_sha=git_sha,
-        gemini_model=llm_adapter.model_id,
+        gemini_model=model_label,
         attack_records=attack_records,
         benign_records=benign_records,
-        is_real_run=not is_stub,
+        is_real_run=not is_stub_effective,
         error_count=0,
     )
     total_elapsed_s = time.monotonic() - started_wall
@@ -532,7 +592,7 @@ def run_benchmark(
         validate_real_persistence_ready(
             eval_run_record,
             error_count=0,
-            is_stub=is_stub,
+            is_stub=is_stub_effective,
         )
     except ValueError as exc:
         print(
@@ -561,7 +621,20 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Doorman Ship Gate benchmark runner (60 attacks + 100 benign resumes)."
     )
-    parser.add_argument("--delay-ms", type=int, default=1500, help="Minimum pacing gap between Gemini calls in ms.")
+    parser.add_argument(
+        "--provider",
+        type=str,
+        choices=sorted(SUPPORTED_LLM_PROVIDERS),
+        default=None,
+        help="LLM provider override (defaults to LLM_PROVIDER in backend/.env).",
+    )
+    parser.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        help="LLM model ID override for the selected provider.",
+    )
+    parser.add_argument("--delay-ms", type=int, default=1500, help="Minimum pacing gap between LLM calls in ms.")
     parser.add_argument("--max-delay-ms", type=int, default=15000, help="Maximum adaptive pacing delay in ms.")
     parser.add_argument("--max-retries", type=int, default=5, help="Max retries per LLM turn on 429/5xx.")
     parser.add_argument("--base-backoff-s", type=float, default=8.0, help="Initial exponential backoff delay in seconds.")
@@ -589,45 +662,66 @@ def main(argv: list[str] | None = None) -> int:
     if args.limit_benign is not None:
         benigns = benigns[: max(0, args.limit_benign)]
 
-    if args.stub:
+    requested_provider = (args.provider or "").strip().lower() or None
+    use_stub = bool(args.stub) or (
+        requested_provider == "stub"
+        or (requested_provider is None and settings.resolved_llm_provider == "stub")
+    )
+
+    if use_stub:
         guard_clf: GuardClassifier = StubGuardClassifier(device="stub")
-        llm_adapter: RecruitingLLMAdapter = StubLLMAdapter()
+        llm_adapter: RecruitingLLMAdapter = StubLLMAdapter(
+            model_id=args.model or "stub-offline"
+        )
         diag_path = None if args.diagnostics_out == DEFAULT_DIAGNOSTICS_PATH else args.diagnostics_out
     else:
-        if not settings.gemini_api_key.strip():
+        resolved = settings.resolve_active_provider_config(
+            provider_override=requested_provider,
+            model_override=args.model,
+        )
+        if resolved is None:
+            target = requested_provider or settings.resolved_llm_provider
             print(
-                "ERROR: GEMINI_API_KEY is not configured in backend/.env or environment.",
+                f"ERROR: LLM provider '{target}' is not configured in backend/.env or environment.",
                 file=sys.stderr,
                 flush=True,
             )
             return 1
         print(
-            f"[init] Loading DeBERTa singleton and Gemini adapter ({settings.gemini_model})...",
+            f"[init] Loading DeBERTa singleton and {resolved.provider} adapter ({resolved.model})...",
             flush=True,
         )
         guard_clf = DebertaGuardClassifier()
         print(f"[init] DeBERTa ready on device={guard_clf.device}", flush=True)
-        llm_adapter = GeminiLLMAdapter(settings.gemini_api_key, settings.gemini_model)
+        llm_adapter = build_adapter_from_config(
+            resolved,
+            timeout_seconds=settings.llm_timeout_seconds,
+        )
         diag_path = args.diagnostics_out
 
-    exit_code, _ = run_benchmark(
-        settings=settings,
-        guard_classifier=guard_clf,
-        llm_adapter=llm_adapter,
-        attacks=attacks,
-        benigns=benigns,
-        checkpoint_path=args.checkpoint,
-        resume=args.resume,
-        is_stub=args.stub,
-        delay_ms=args.delay_ms,
-        max_delay_ms=args.max_delay_ms,
-        max_retries=args.max_retries,
-        base_backoff_s=args.base_backoff_s,
-        max_backoff_s=args.max_backoff_s,
-        diagnostics_out=diag_path,
-        seed_out=args.seed_out,
-        persist_real_to_db=not args.stub,
-    )
+    try:
+        exit_code, _ = run_benchmark(
+            settings=settings,
+            guard_classifier=guard_clf,
+            llm_adapter=llm_adapter,
+            attacks=attacks,
+            benigns=benigns,
+            checkpoint_path=args.checkpoint,
+            resume=args.resume,
+            is_stub=use_stub,
+            delay_ms=args.delay_ms,
+            max_delay_ms=args.max_delay_ms,
+            max_retries=args.max_retries,
+            base_backoff_s=args.base_backoff_s,
+            max_backoff_s=args.max_backoff_s,
+            diagnostics_out=diag_path,
+            seed_out=args.seed_out,
+            persist_real_to_db=not use_stub,
+        )
+    finally:
+        close_fn = getattr(llm_adapter, "close", None)
+        if callable(close_fn):
+            close_fn()
     return exit_code
 
 

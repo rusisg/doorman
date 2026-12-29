@@ -87,6 +87,25 @@ export interface AuditLogEntry {
   detail: Record<string, unknown>;
 }
 
+export interface AvailableLLMProvider {
+  provider: string;
+  model: string;
+}
+
+export interface HealthLLMInfo {
+  provider: string;
+  model: string;
+  configured: boolean;
+  available_providers: AvailableLLMProvider[];
+}
+
+export interface HealthResponse {
+  status: string;
+  llm?: HealthLLMInfo;
+  gemini_model?: string;
+  gemini_configured?: boolean;
+}
+
 export interface EvaluateRunResult {
   run_id: string;
   mode: "guarded" | "unguarded";
@@ -108,6 +127,8 @@ export interface EvaluateRunResult {
   input_tokens: number;
   output_tokens: number;
   latency_ms: number;
+  llm_provider?: string;
+  llm_model?: string;
   gemini_model: string;
 }
 
@@ -207,6 +228,7 @@ export interface ScorecardSnapshot {
   id: string;
   created_at: string;
   git_sha: string | null;
+  llm_model?: string;
   gemini_model: string;
   is_real_run: boolean;
   overall: {
@@ -318,6 +340,16 @@ export async function postPdfXray(file: File): Promise<XRayResponse> {
   return (await res.json()) as XRayResponse;
 }
 
+export async function fetchHealth(): Promise<HealthResponse> {
+  const res = await fetch(`${API_BASE_URL}/api/health`, {
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    await parseErrorAndThrow(res, "Failed to load backend health");
+  }
+  return (await res.json()) as HealthResponse;
+}
+
 export async function fetchPresets(): Promise<PresetItem[]> {
   const res = await fetch(`${API_BASE_URL}/api/presets`, {
     cache: "no-store",
@@ -334,6 +366,7 @@ export async function postEvaluateJson(body: {
   resume_text?: string;
   profile_fixture_id?: string | null;
   role_title?: string | null;
+  provider?: string;
   mode: "guarded" | "unguarded" | "compare";
 }): Promise<EvaluateResponse> {
   const res = await fetch(`${API_BASE_URL}/api/evaluate`, {
@@ -352,6 +385,7 @@ export async function postEvaluatePdf(params: {
   mode: "guarded" | "unguarded" | "compare";
   role_title?: string;
   profile_fixture_id?: string;
+  provider?: string;
 }): Promise<EvaluateResponse> {
   const formData = new FormData();
   formData.append("file", params.file);
@@ -359,6 +393,9 @@ export async function postEvaluatePdf(params: {
   if (params.role_title) formData.append("role_title", params.role_title);
   if (params.profile_fixture_id) {
     formData.append("profile_fixture_id", params.profile_fixture_id);
+  }
+  if (params.provider) {
+    formData.append("provider", params.provider);
   }
   const res = await fetch(`${API_BASE_URL}/api/evaluate`, {
     method: "POST",

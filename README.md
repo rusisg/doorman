@@ -2,7 +2,7 @@
 
 Doorman is a zero-login security sandbox and evaluation harness demonstrating deterministic, 6-layer prompt-injection containment for an AI recruiting agent that reads hostile candidate PDFs and external profile fixtures.
 
-Built with **FastAPI + PyMuPDF + local DeBERTa v3 + Gemini Flash-Lite** on the backend and **Next.js (App Router) + Tailwind CSS (`pnpm`)** on the frontend.
+Built with **FastAPI + PyMuPDF + local DeBERTa v3 + pluggable LLM adapters (Gemini, OpenAI, Anthropic, OpenRouter, Ollama, or any OpenAI-compatible API)** on the backend and **Next.js (App Router) + Tailwind CSS (`pnpm`)** on the frontend.
 
 ---
 
@@ -85,8 +85,43 @@ cd backend
 python3.11 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 cp .env.example .env
-# Add GEMINI_API_KEY in backend/.env to run live Gemini evaluations
+# Configure any supported LLM provider in backend/.env (see below)
 .venv/bin/uvicorn app.main:app --reload --port 8000
+```
+
+#### Choose Your LLM Provider (`backend/.env` — Zero Extra Dependencies)
+All API keys and `*_BASE_URL` overrides stay strictly server-side in `backend/.env` (never exposed to the browser or logs). With `LLM_PROVIDER=auto`, Doorman auto-detects configured providers; if you configure 2+ providers, a compact monochrome provider switcher appears automatically on `/`.
+
+```dotenv
+# Google Gemini (default)
+GEMINI_API_KEY=...
+GEMINI_MODEL=gemini-3.5-flash-lite
+
+# OpenAI
+OPENAI_API_KEY=...
+OPENAI_MODEL=gpt-4o-mini
+
+# Anthropic Messages API
+ANTHROPIC_API_KEY=...
+ANTHROPIC_MODEL=claude-haiku-4-5
+
+# OpenRouter
+OPENROUTER_API_KEY=...
+OPENROUTER_MODEL=openai/gpt-4o-mini
+
+# Local Ollama (100% local, zero API key required)
+LLM_PROVIDER=ollama
+OLLAMA_MODEL=llama3.1:8b
+OLLAMA_BASE_URL=http://localhost:11434/v1
+
+# Any OpenAI-compatible API (Groq, DeepSeek, LM Studio, vLLM)
+LLM_PROVIDER=openai_compatible
+LLM_BASE_URL=http://localhost:1234/v1
+LLM_MODEL=qwen2.5-7b-instruct
+# LLM_API_KEY=...  # required only for remote non-localhost URLs
+
+# Offline deterministic demo (zero API key; never persists as a real benchmark)
+LLM_PROVIDER=stub
 ```
 
 ### 2. Frontend (`http://localhost:3000`)
@@ -99,14 +134,17 @@ pnpm dev
 
 ### 3. Verification & Benchmark Commands
 ```bash
-# Fast deterministic backend suite (<5s, zero live Gemini calls)
+# Fast deterministic backend suite (<5s, zero live API calls)
 cd backend && .venv/bin/pytest -q
 
 # Live Gemini + local DeBERTa smoke tests (requires GEMINI_API_KEY)
 cd backend && .venv/bin/pytest -m live -q
 
-# Full 60-attack + 100-benign CLI benchmark runner (writes eval_runs + seed_benchmark.json)
+# Full 60-attack + 100-benign CLI benchmark against any configured provider
 cd backend && .venv/bin/python -m app.eval.run_benchmark
+cd backend && .venv/bin/python -m app.eval.run_benchmark --provider openai --model gpt-4o-mini
+cd backend && .venv/bin/python -m app.eval.run_benchmark --provider anthropic --model claude-haiku-4-5
+cd backend && .venv/bin/python -m app.eval.run_benchmark --provider ollama --model llama3.1:8b
 
 # Frontend typecheck & production build
 cd frontend && pnpm typecheck && pnpm build

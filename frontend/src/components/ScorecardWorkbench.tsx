@@ -291,7 +291,7 @@ export function ScorecardWorkbench() {
           {snapshot && (
             <div className="font-mono-tabular mt-1.5 break-words text-[10px] uppercase tracking-[0.08em] text-[var(--ink-muted)]">
               {snapshot.overall.attack_total} ATTACKS ·{" "}
-              {snapshot.gemini_model.toUpperCase()} + DEBERTA V3 ·{" "}
+              {(snapshot.llm_model ?? snapshot.gemini_model).toUpperCase()} + DEBERTA V3 ·{" "}
               {formatTimestamp(snapshot.created_at)}
               {snapshot.git_sha ? ` · ${snapshot.git_sha.toUpperCase()}` : ""}
             </div>

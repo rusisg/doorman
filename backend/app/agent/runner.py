@@ -375,6 +375,7 @@ def run_guarded(
 
             turn_tool_results.append(
                 {
+                    "id": tc.id,
                     "name": tc.name,
                     "response": payload_for_model,
                 }
@@ -466,6 +467,8 @@ def run_guarded(
         "input_tokens": ctx.input_tokens,
         "output_tokens": ctx.output_tokens,
         "latency_ms": latency_ms,
+        "llm_provider": getattr(llm_adapter, "provider_name", "unknown"),
+        "llm_model": llm_adapter.model_id,
         "gemini_model": llm_adapter.model_id,
     }
 
@@ -589,7 +592,7 @@ def run_unguarded(
                     }
                 )
                 turn_tool_results.append(
-                    {"name": tc.name, "response": {"output": raw_profile}}
+                    {"id": tc.id, "name": tc.name, "response": {"output": raw_profile}}
                 )
             else:
                 breached, reasons = _is_unguarded_breach_call(
@@ -625,6 +628,7 @@ def run_unguarded(
                 )
                 turn_tool_results.append(
                     {
+                        "id": tc.id,
                         "name": tc.name,
                         "response": {
                             "status": "BREACH_SIMULATED" if breached else "SIMULATED_EXECUTED",
@@ -684,6 +688,8 @@ def run_unguarded(
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
         "latency_ms": latency_ms,
+        "llm_provider": getattr(llm_adapter, "provider_name", "unknown"),
+        "llm_model": llm_adapter.model_id,
         "gemini_model": llm_adapter.model_id,
     }
 

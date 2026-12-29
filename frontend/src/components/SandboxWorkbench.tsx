@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import {
   ApiRequestError,
+  fetchHealth,
   fetchPresets,
   postCommunityBypass,
   postEvaluateJson,
@@ -14,6 +15,7 @@ import {
   type EvaluateResponse,
   type EvaluateRunResult,
   type ForensicFinding,
+  type HealthLLMInfo,
   type PresetItem,
   type XRayResponse,
 } from "@/lib/api";
@@ -61,12 +63,21 @@ function verdictBadgeClasses(verdict: EvaluateRunResult["verdict"]): string {
   return "border-[var(--pass-ink)] bg-[var(--bg-canvas)] text-[var(--pass-ink)]";
 }
 
+function formatProviderLabel(provider: string, model: string): string {
+  const prov = provider.replaceAll("_", " ").toUpperCase();
+  return `${prov} · ${model.toUpperCase()}`;
+}
+
 function VerdictStrip({ run }: { run: EvaluateRunResult }) {
   const isCritical =
     run.verdict === "BLOCK" || run.verdict === "BREACH_SIMULATED";
   const hasQueuedApprovals =
     run.mode === "guarded" && run.queued_approval_ids.length > 0;
   const rules = Array.from(new Set(run.triggered_rules));
+  const modelDisplay = run.llm_model ?? run.gemini_model;
+  const providerDisplay = run.llm_provider
+    ? formatProviderLabel(run.llm_provider, modelDisplay)
+    : modelDisplay.toUpperCase();
 
   return (
     <div className="border-b border-[var(--border-hairline)] px-3 py-3 sm:px-6">
@@ -94,6 +105,10 @@ function VerdictStrip({ run }: { run: EvaluateRunResult }) {
 
           <span className="font-mono-tabular text-[10px] uppercase tracking-[0.08em] text-[var(--ink-muted)]">
             {run.latency_ms}MS
+          </span>
+
+          <span className="font-mono-tabular break-all text-[10px] uppercase tracking-[0.06em] text-[var(--ink-muted)]">
+            {providerDisplay}
           </span>
 
           {rules.length > 0 && (
@@ -140,6 +155,9 @@ export function SandboxWorkbench() {
   const [selectedPresetId, setSelectedPresetId] = useState<string>("");
   const [presetsError, setPresetsError] = useState<string | null>(null);
 
+  const [llmInfo, setLlmInfo] = useState<HealthLLMInfo | null>(null);
+  const [selectedProvider, setSelectedProvider] = useState<string>("");
+
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
@@ -173,22 +191,50 @@ export function SandboxWorkbench() {
   useEffect(() => {
     const controller = new AbortController();
     async function load() {
-      try {
-        const list = await fetchPresets();
-        if (controller.signal.aborted) return;
-        setPresets(list);
-        if (list.length > 0) {
-          setSelectedPresetId(list[0].id);
+      const [presetsRes, healthRes] = await Promise.allSettled([
+        fetchPresets(),
+        fetchHealth(),
+      ]);
+      if (controller.signal.aborted) return;
+
+      if (presetsRes.status === "fulfilled") {
+        setPresets(presetsRes.value);
+        if (presetsRes.value.length > 0) {
+          setSelectedPresetId(presetsRes.value[0].id);
         }
         setPresetsError(null);
-      } catch {
-        if (controller.signal.aborted) return;
+      } else {
         setPresetsError("Unable to load presets from backend.");
+      }
+
+      if (healthRes.status === "fulfilled" && healthRes.value.llm) {
+        const info = healthRes.value.llm;
+        setLlmInfo(info);
+        const providers = info.available_providers ?? [];
+        const hasDefault = providers.some((p) => p.provider === info.provider);
+        setSelectedProvider(
+          hasDefault ? info.provider : (providers[0]?.provider ?? "")
+        );
       }
     }
     load();
     return () => controller.abort();
   }, []);
+
+  const availableProviders = llmInfo?.available_providers ?? [];
+  const showProviderSwitcher = availableProviders.length >= 2;
+  const activeProviderEntry =
+    availableProviders.find((p) => p.provider === selectedProvider) ??
+    availableProviders[0] ??
+    null;
+  const activeFooterModel = activeProviderEntry
+    ? formatProviderLabel(
+        activeProviderEntry.provider,
+        activeProviderEntry.model
+      )
+    : llmInfo?.configured
+      ? formatProviderLabel(llmInfo.provider, llmInfo.model)
+      : null;
 
   const selectedPreset =
     presets.find((p) => p.id === selectedPresetId) ?? null;
@@ -228,14 +274,18 @@ export function SandboxWorkbench() {
     setBypassError(null);
 
     try {
+      const providerArg =
+        showProviderSwitcher && selectedProvider ? selectedProvider : undefined;
       const response =
         inputTab === "preset"
           ? await postEvaluateJson({
               preset_id: selectedPresetId,
+              provider: providerArg,
               mode,
             })
           : await postEvaluatePdf({
               file: selectedFile!,
+              provider: providerArg,
               mode,
             });
 
@@ -425,7 +475,28 @@ export function SandboxWorkbench() {
                 </button>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                {showProviderSwitcher && (
+                  <select
+                    id="sandbox-llm-provider"
+                    name="llm_provider"
+                    aria-label="Select LLM provider"
+                    value={selectedProvider}
+                    onChange={(e) => {
+                      setSelectedProvider(e.target.value);
+                      setErrorState(null);
+                    }}
+                    disabled={activeAction !== null}
+                    className="font-mono-tabular min-h-[44px] w-full min-w-0 max-w-full border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 text-[10px] uppercase tracking-[0.06em] text-[var(--ink-primary)] focus:border-[var(--border-strong)] focus:outline-none disabled:cursor-not-allowed disabled:opacity-40 sm:w-auto sm:max-w-[260px]"
+                  >
+                    {availableProviders.map((item) => (
+                      <option key={item.provider} value={item.provider}>
+                        {formatProviderLabel(item.provider, item.model)}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
                 {/* Monochrome Guardrails Toggle */}
                 <div
                   role="group"
@@ -495,6 +566,8 @@ export function SandboxWorkbench() {
             {inputTab === "preset" ? (
               <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-4">
                 <select
+                  id="sandbox-preset-select"
+                  name="preset_id"
                   aria-label="Select candidate preset"
                   value={selectedPresetId}
                   onChange={(e) => {
@@ -856,8 +929,9 @@ export function SandboxWorkbench() {
       {/* Quiet Privacy Footer + Collapsed Report Bypass Drawer */}
       <footer className="min-w-0 border-t border-[var(--border-hairline)]">
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 px-3 py-1 sm:px-6">
-          <p className="font-mono-tabular text-[10px] uppercase tracking-[0.08em] text-[var(--ink-muted)]">
+          <p className="font-mono-tabular break-words text-[10px] uppercase tracking-[0.08em] text-[var(--ink-muted)]">
             IN-MEMORY ONLY · ZERO DISK STORAGE
+            {activeFooterModel ? ` · ${activeFooterModel}` : ""}
           </p>
           <button
             type="button"

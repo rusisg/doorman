@@ -110,5 +110,19 @@
       "Full backend test suite (pytest -q <5s), frontend typecheck + production build (pnpm typecheck && pnpm build), and /browser audit across /, /approvals, and /scorecard at 1280x800 and 390x844 pass with zero console/network errors (including zero /favicon.ico 404s) and 0px horizontal overflow"
     ],
     "status": "passing"
+  },
+  {
+    "id": "F10-multi-provider-llm-support",
+    "screen": "/",
+    "title": "Zero-dependency multi-provider LLM adapters (Gemini, OpenAI-compatible, Anthropic, Ollama, stub) and optional switcher",
+    "acceptance_criteria": [
+      "Zero new Python or Node dependencies: OpenAICompatibleLLMAdapter (OpenAI, OpenRouter, Ollama, LM Studio, vLLM, Groq, DeepSeek) and AnthropicLLMAdapter reuse existing httpx alongside google-genai GeminiLLMAdapter and deterministic StubLLMAdapter via a shared canonical 4-tool schema",
+      "Strict wire-protocol handling: runner.py propagates tc.id into every tool_result entry; Anthropic sends top-level system + required max_tokens, maps tools to input_schema, treats tool_use.input as a JSON object, and groups parallel tool_result blocks into a single user message with matching tool_use_id; OpenAI-compatible sends system role, matches tool_call_id, allows empty/placeholder keys for local base URLs, and defensively parses malformed stringified tool arguments",
+      "Zero secret or SSRF exposure: all API keys and *_BASE_URL values stay strictly server-side in backend/.env; GET /api/health exposes only safe provider/model metadata (never keys or base URLs); POST /api/evaluate accepts only server-configured provider names; exception and audit logs never leak keys or auth headers",
+      "CLI benchmark runner supports --provider and --model flags while preserving backend/data/seed_benchmark.json untouched and refusing to persist stub runs as is_real_run=True",
+      "Frontend '/' displays a quiet active provider/model indicator and renders a compact Gallery Print monochrome provider switcher ONLY when >=2 providers are configured (0px radius, 0px horizontal overflow at 390x844); /scorecard displays llm_model fallback cleanly",
+      "Deterministic pytest -q (<5s, zero live API calls) using httpx.MockTransport tests OpenAI-compatible, Anthropic, Ollama tool round-trips, malformed tool JSON recovery, and 429/503 retries; pnpm typecheck && pnpm build and /browser QA at 1280x800 and 390x844 pass with zero errors"
+    ],
+    "status": "passing"
   }
 ]
