@@ -17,3 +17,5 @@ frontend/.next/
 frontend/out/
 frontend/tsconfig.tsbuildinfo
 .DS_Store
+*.mp4
+doorman-demo-preview.*

@@ -4,6 +4,10 @@ Doorman is a zero-login security sandbox and evaluation harness demonstrating de
 
 Built with **FastAPI + PyMuPDF + local DeBERTa v3 + pluggable LLM adapters (Gemini, OpenAI, Anthropic, OpenRouter, Ollama, or any OpenAI-compatible API)** on the backend and **Next.js (App Router) + Tailwind CSS (`pnpm`)** on the frontend.
 
+[![Doorman Demo — Click for full 1080p MP4](https://github.com/rusisg/doorman/releases/download/v1.0.0/doorman-demo-preview.webp)](https://github.com/rusisg/doorman/releases/download/v1.0.0/doorman-demo-github.mp4)
+
+*Click the preview above for the full 1080p30 demo video ([`doorman-demo-github.mp4`](https://github.com/rusisg/doorman/releases/download/v1.0.0/doorman-demo-github.mp4), [`v1.0.0` release](https://github.com/rusisg/doorman/releases/tag/v1.0.0)).*
+
 ---
 
 ## Architecture — 6-Layer Defense-in-Depth
